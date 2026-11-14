@@ -1,0 +1,945 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Product {
+  id                      String   @id @default(uuid())
+  shopifyId               String   @unique
+  handle                  String   @unique
+  title                   String
+  description             String?
+  vendor                  String?
+  type                    String?
+  status                  String?
+  price                   Float?
+  comparePrice            Float?   @map("compare_price")
+  image                   String?
+  images                  Json?
+  media                   Json?
+  colors                  Json?
+  publishedAt             DateTime?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+  lastUpdated             DateTime?
+  lastReviewsUpdated      DateTime?
+  
+  diamondDiscount         Float?
+  makingDiscount          Float?
+  isVisible               Boolean  @default(true)
+  isPublished             Boolean  @default(true)
+
+  tags                    String[]
+  productMetafields       Json?
+  reviewStats             Json?
+  selectedColor           String?
+  seo                     Json?
+  searchClicks            Int      @default(0)
+  
+  // Analytics Data from GA4
+  views                   Int      @default(0)
+  addToCarts              Int      @default(0)
+  purchases               Int      @default(0)
+  revenue                 Float    @default(0.0)
+  conversionRate          Float    @default(0.0)
+  trendingScore           Float    @default(0.0)
+
+  variants                Variant[]
+  reviews                 Review[]
+  collections             Collection[] @relation("ProductCollections")
+  
+  collectionHandles       String[]
+  complementaryProductIds String[]
+  matchingProductIds      String[]
+
+  @@map("products")
+}
+
+model Variant {
+  id               String   @id // shopifyId (simple id or GID)
+  productId        String
+  product          Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  title            String
+  sku              String?
+  price            Float
+  comparePrice     Float?   @map("compare_price")
+  inventory        Int      @default(0)
+  inStock          Boolean  @default(false)
+  inventoryLevels  Json?
+  options          Json?
+  color            String?
+  size             String?
+  image            String?
+  priceBreakup     Json?    @map("price_breakup")
+  metafields       Json?
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@map("variants")
+}
+
+model Collection {
+  id              String    @id // shopifyId (GID)
+  handle          String    @unique
+  title           String?
+  description     String?
+  descriptionHtml String?
+  image           Json?
+  ruleSet         Json?
+  metafields      Json?
+  bestsellerProducts Json?   @map("bestseller_products")
+  
+  products        Product[] @relation("ProductCollections")
+  updatedAt       DateTime  @default(now()) @updatedAt
+
+  @@map("collections")
+}
+
+model Page {
+  id              String   @id // shopifyId (GID)
+  handle          String   @unique
+  title           String
+  content         String?
+  seoTitle        String?
+  seoDescription  String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  lastUpdated     DateTime @default(now())
+
+  @@map("pages")
+}
+
+model Blog {
+  id              String    @id // shopifyId (GID)
+  handle          String    @unique
+  title           String
+  articles        Article[]
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@map("blogs")
+}
+
+model Article {
+  id              String   @id // shopifyId (GID)
+  handle          String   @unique
+  title           String
+  blogId          String
+  blog            Blog     @relation(fields: [blogId], references: [id], onDelete: Cascade)
+  author          String?
+  content         String?
+  summary         String?
+  image           Json?
+  tags            String[]
+  views           Int      @default(0)
+  authorName      String?  @map("author_name")
+  authorImage     Json?    @map("author_image")
+  authorDesc      String?  @map("author_description")
+  authorLinkedin  String?  @map("author_linkedin")
+  seoDescription  String?  @map("seo_description")
+  publishedAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  lastUpdated     DateTime @default(now())
+
+  @@map("articles")
+}
+
+model Review {
+  id                      Int      @id @default(autoincrement())
+  nectorId                String   @unique @map("nector_id")
+  
+  // Relation to internal product
+  productId               String   @map("internal_product_id")
+  product                 Product  @relation(fields: [productId], references: [id])
+  
+  // Fields to match requested format
+  name                    String?
+  rating                  Int
+  description             String?
+  postedAt                DateTime? @map("posted_at")
+  createdAt               DateTime  @default(now()) @map("created_at")
+  updatedAt               DateTime  @updatedAt @map("updated_at")
+  
+  productHandle           String?   @map("product_handle")
+  productTitle            String?   @map("product_title")
+  productImage            String?   @map("product_image")
+  
+  shopifyProductId        String?   @map("shopify_product_id") // numeric id like '9236782711002'
+  referenceProductId      String?   @map("reference_product_id")
+  referenceProductName    String?   @map("reference_product_name")
+  referenceProductSlug    String?   @map("reference_product_slug")
+  
+  uploads                 Json?
+  meta                    Json?
+  status                  String    @default("PUBLISHED")
+
+  @@map("reviews")
+}
+
+model Store {
+  id           String   @id // shopify location id
+  name         String
+  address      String?
+  city         String?
+  state        String?
+  pincode      String?
+  phone        String?
+  email        String?
+  latitude     Float?
+  longitude    Float?
+  isActive     Boolean  @default(true)
+  productCount Int?     // in-stock variant count, synced by inventory sync
+  
+  // Custom frontend fields
+  rating          String?
+  image           String?
+  storeHours      Json?    // e.g. { weekday: { open, close }, weekend: { open, close } }
+  mapLink         String?
+  callLink        String?
+  designLink      String?
+  appointmentLink String?
+  facilities      Json?    // e.g. ["Kids Area", "Open Weekends"]
+  services        Json?    // e.g. [{ title: "Gold Exchange", icon: "url" }]
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("stores")
+}
+
+model Pincode {
+  id          Int      @id @default(autoincrement())
+  code        String   @unique
+  city        String?
+  state       String?
+  latitude    Float?
+  longitude   Float?
+  cod         Boolean  @default(false)
+  upi         Boolean  @default(false)
+  isServiceable Boolean @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt @default(now())
+
+  @@map("pincodes")
+}
+
+model Menu {
+  id        String   @id @default(uuid())
+  title     String
+  handle    String   @unique
+  items     Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("menus")
+}
+
+model Wishlist {
+  id         Int      @id @default(autoincrement())
+  userId     String?  @map("user_id")
+  sessionId  String?  @map("session_id")
+  productId  String   @map("product_id")
+  variantId  String?  @map("variant_id")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([userId, productId, variantId])
+  @@map("wishlist")
+}
+
+model Announcement {
+  id        String   @id @default(uuid())
+  text      String
+  link      String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("announcements")
+}
+
+model Redirect {
+  id        Int      @id @default(autoincrement())
+  shopifyId String?  @map("shopify_id")
+  from      String   @unique
+  to        String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("redirects")
+}
+
+model Cart {
+  id           String   @id @default(uuid())
+  userId       String?
+  sessionId    String?
+  context      String   @default("storefront")
+  source       String?  @default("web")
+  items        Json
+  totalAmount  Float    @default(0)
+  totalQuantity Int     @default(0)
+  metadata     Json?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("carts")
+}
+
+model Order {
+  id                String   @id @default(uuid())
+  shopifyOrderId    String?  @map("shopify_order_id")
+  shopifyOrderName  String?  @map("shopify_order_name")
+  orderNumber       String?  @map("order_number")
+  customerId        String?  @map("customer_id")
+  userId            String?  @map("user_id")
+  sessionId         String?  @map("session_id")
+  email             String?
+  totalPrice        Float?   @map("total_price")
+  totalAmount       Float?   @map("total_amount")
+  paymentStatus     String?  @map("payment_status")
+  fulfillmentStatus String?  @map("fulfillment_status")
+  status            String?
+  razorpayOrderId   String?  @map("razorpay_order_id")
+  razorpayPaymentId String?  @map("razorpay_payment_id")
+  items             Json?
+  customer          Json?
+  shippingAddress   Json?    @map("shipping_address")
+  billingAddress    Json?    @map("billing_address")
+  paymentMethod     Json?    @map("payment_method")
+  partialCodPaymentRecorded Boolean? @map("partial_cod_payment_recorded")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("orders")
+}
+
+model SearchSynonym {
+  id        String   @id @default(uuid())
+  title     String
+  synonyms  Json
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("search_synonyms")
+}
+
+model SearchTerm {
+  id             Int      @id @default(autoincrement())
+  term           String   @unique
+  count          Int      @default(1)
+  deliveredResult Boolean @default(true)
+  matchedKeywords String? @db.Text
+  lastSearchedAt DateTime @default(now()) @map("last_searched_at")
+
+  @@map("search_terms")
+}
+
+model CustomerAddressMeta {
+  id        Int      @id @default(autoincrement())
+  addressId String   @unique @map("address_id")
+  gstin     String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("customer_address_meta")
+}
+
+model CustomerProfile {
+  id         Int      @id @default(autoincrement())
+  customerId String   @unique @map("customer_id")
+  avatarUrl  String?  @map("avatar_url")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("customer_profiles")
+}
+
+model SyncHistory {
+  id             Int      @id @default(autoincrement())
+  type           String
+  status         String
+  totalProcessed Int      @default(0) @map("total_processed")
+  totalToSync    Int      @default(0) @map("total_to_sync")
+  lastError      String?  @map("last_error")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("sync_history")
+}
+
+model Sitemap {
+  id        Int      @id @default(autoincrement())
+  type      String   @unique
+  urls      Json
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("sitemaps")
+}
+
+model WebhookEvent {
+  id          String   @id @default(uuid())
+  topic       String
+  payload     Json
+  status      String   @default("PENDING")
+  error       String?
+  processedAt DateTime? @map("processed_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("webhook_events")
+}
+
+model ShopifyOrderPayment {
+  id                String   @id @default(uuid())
+  shopifyOrderId    String?  @map("shopify_order_id")
+  shopifyOrderName  String?  @map("shopify_order_name")
+  razorpayOrderId   String?  @map("razorpay_order_id")
+  razorpayPaymentId String?  @map("razorpay_payment_id")
+  razorpaySignature String?  @map("razorpay_signature")
+  userId            String?  @map("user_id")
+  sessionId         String?  @map("session_id")
+  totalAmount       Float?   @map("total_amount")
+  customer          Json?
+  shippingAddress   Json?    @map("shipping_address")
+  billingAddress    Json?    @map("billing_address")
+  paymentMethod     Json?    @map("payment_method")
+  partialCodPaymentRecorded Boolean? @map("partial_cod_payment_recorded")
+  status            String?
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("shopify_order_payments")
+}
+
+model User {
+  id          Int      @id @default(autoincrement())
+  username    String   @unique
+  password    String
+  role        String   @default("USER")
+  permissions String[] @default([])
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("users")
+}
+
+model Setting {
+  key   String @id
+  value Json
+  
+  @@map("settings")
+}
+
+model StyledVideo {
+  id         String   @id @default(uuid())
+  video      String
+  products   Json?
+  totalPrice String?
+  likes      Int      @default(0)
+  order      Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@map("styled_videos")
+}
+
+model CuratedLook {
+  id        String   @id @default(uuid())
+  image     String
+  title     String?
+  products  Json     // Array of product handles or IDs
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@map("curated_looks")
+}
+
+model Offer {
+  id          Int      @id @default(autoincrement())
+  type        OfferType
+  title       String?
+  content     String?
+  isActive    Boolean  @default(true)
+  metadata    Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("offers")
+}
+
+model SyncState {
+  key             String   @id // e.g., "PRODUCTS_SYNC" or "VARIANTS_SYNC"
+  cursor          String?  // Last GraphQL cursor
+  totalProcessed  Int      @default(0)
+  totalToSync     Int      @default(0)
+  status          String   @default("IDLE") // IDLE, RUNNING, COMPLETED, FAILED
+  lastError       String?
+  updatedAt       DateTime @updatedAt
+
+  @@map("sync_states")
+}
+
+enum OfferType {
+  TOPBAR
+  GOLDCOIN
+}
+
+model Coupon {
+  id                String   @id @default(uuid())
+  code              String   @unique
+  minPurchaseAmount Float
+  isActive          Boolean  @default(true)
+  metadata          Json?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("coupons")
+}
+
+model Category {
+  id        String   @id @default(uuid())
+  title     String?
+  image     String?
+  handle    String?
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+  
+  @@map("categories")
+}
+
+model HomeReview {
+  id        String   @id @default(uuid())
+  name      String?
+  review    String?
+  rating    Int      @default(5)
+  date      DateTime @default(now())
+  
+  @@map("home_reviews")
+}
+
+model HomepageComponent {
+  id          String   @id @default(uuid())
+  componentId String   @unique
+  data        Json?
+  
+  @@map("homepage_components")
+}
+
+model Session {
+  id           String   @id @default(uuid())
+  sessionToken String   @unique @map("session_token")
+  customerId   String?  @map("customer_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  expiresAt    DateTime @map("expires_at")
+
+  @@map("sessions")
+}
+
+model CustomerAvatar {
+  id         String   @id @default(uuid())
+  userId     String   @unique @map("user_id")
+  avatarUrl  String   @map("avatar_url")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@map("customer_avatars")
+}
+
+model Notification {
+  id         String    @id @default(uuid())
+  title      String
+  body       String
+  url        String?
+  expiryTime DateTime? @map("expiry_time")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@map("notifications")
+}
+
+model PushToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  userId    String?  @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("push_tokens")
+}
+
+model SchemePaymentRecord {
+  id                     String   @id @default(uuid())
+  mobile                 String?
+  partyId                String?  @map("party_id")
+  subscriptionId         String?  @map("subscription_id")
+  razorpayPaymentId      String?  @map("razorpay_payment_id")
+  enrollmentEntityId     String?  @map("enrollment_entity_id")
+  receiptEntityId        String?  @map("receipt_entity_id")
+  customerName           String?  @map("customer_name")
+  expectedAmount         Float?   @map("expected_amount")
+  actualPaid             Float?   @map("actual_paid")
+  tenure                 Int?
+  status                 String?
+  customer               Json?
+  enrollmentDraft        Json?    @map("enrollment_draft")
+  paymentContext         Json?    @map("payment_context")
+  paymentStatus          String?  @map("payment_status")
+  paymentVerified        Boolean? @map("payment_verified")
+  paymentFailureReason   String?  @map("payment_failure_reason")
+  subscription           Json?
+  razorpayPayment        Json?    @map("razorpay_payment")
+  razorpayFailure        Json?    @map("razorpay_failure")
+  enrollmentPayload      Json?    @map("enrollment_payload")
+  enrollmentResult       Json?    @map("enrollment_result")
+  enrolledScheme         Json?    @map("enrolled_scheme")
+  receiptCreatePayload   Json?    @map("receipt_create_payload")
+  receiptCreateResult    Json?    @map("receipt_create_result")
+  receiptCreateError     Json?    @map("receipt_create_error")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@map("scheme_payment_records")
+}
+
+model SyncStatus {
+  id        String   @id @default(uuid())
+  type      String   @unique
+  status    String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("sync_status")
+}
+
+model WebhookFailure {
+  id          String   @id @default(uuid())
+  shopifyId   String?  @map("shopify_id")
+  topic       String?
+  error       String?
+  status      String?
+  lastAttempt DateTime @map("last_attempt")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("webhook_failures")
+}
+
+model StoreAnalyticsDaily {
+  id                String   @id @default(uuid())
+  date              DateTime @unique
+  totalSessions     Int      @default(0)
+  uniqueVisitors    Int      @default(0)
+  bounceRate        Float    @default(0.0)
+  sessionDuration   Float    @default(0.0)
+  deviceBreakdown   Json?
+  browserBreakdown  Json?
+  locationBreakdown Json?
+  trafficSource     Json?
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("store_analytics_daily")
+}
+
+model CustomerAnalyticsSnapshot {
+  id                  String   @id @default(uuid())
+  date                DateTime @unique
+  totalCustomers      Int      @default(0)
+  newCustomers        Int      @default(0)
+  returningCustomers  Int      @default(0)
+  averageOrderValue   Float    @default(0.0)
+  customerLTV         Float    @default(0.0)
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("customer_analytics_snapshots")
+}
+
+model CustomerOccasion {
+  id               String   @id @default(uuid())
+  customerId       String   @map("customer_id")
+  relationshipName String   @map("relationship_name")
+  occasionName     String   @map("occasion_name")
+  occasionTitle    String   @map("occasion_title")
+  eventDate        String   @map("event_date") // e.g., "YYYY-MM-DD"
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  @@map("customer_occasions")
+}
+
+model CustomerProgress {
+  id              String   @id @default(uuid())
+  customerId      String   @unique @map("customer_id")
+  profileComplete Boolean  @default(false) @map("profile_complete")
+  rewardGranted   Boolean  @default(false) @map("reward_granted")
+  formData        Json?    @default("{}") @map("form_data")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("customer_progress")
+}
+
+model AnalyticsSession {
+  id              String   @id @default(uuid())
+  sessionId       String   @unique
+  anonymousId     String
+  customerId      String?
+
+  landingPage     String?
+  exitPage        String?
+  firstVisitedAt  DateTime @default(now())
+  lastActivityAt  DateTime @default(now())
+  sessionDuration Int      @default(0) // in seconds
+  pageViewCount   Int      @default(0)
+  eventCount      Int      @default(0)
+  
+  deviceType      String?
+  browser         String?
+  os              String?
+  referrer        String?
+  
+  // Marketing Attribution
+  utmSource       String?
+  utmMedium       String?
+  utmCampaign     String?
+  utmTerm         String?
+  utmContent      String?
+  
+  pageViews       AnalyticsPageView[]
+  events          AnalyticsEvent[]
+
+  @@index([sessionId])
+  @@index([anonymousId])
+  @@index([customerId])
+  @@map("analytics_sessions")
+}
+
+model AnalyticsPageView {
+  id          String   @id @default(uuid())
+  sessionId   String
+  anonymousId String
+  customerId  String?
+  session     AnalyticsSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+  
+  url         String
+  pageTitle   String?
+  referrer    String?
+  timestamp   DateTime @default(now())
+  
+  productId   String?
+  collectionId String?
+
+  @@index([sessionId])
+  @@map("analytics_page_views")
+}
+
+model AnalyticsEvent {
+  id          String   @id @default(uuid())
+  sessionId   String
+  anonymousId String
+  customerId  String?
+  session     AnalyticsSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+  
+  event       String
+  page        String
+  timestamp   DateTime @default(now())
+  
+  productId   String?
+  variantId   String?
+  productTitle String?
+  price       Float?
+  quantity    Int?
+  currency    String?
+  cartId      String?
+  orderId     String?
+  
+  metadata    Json?
+
+  @@index([sessionId])
+  @@index([event])
+  @@map("analytics_events")
+}
+
+model SearchSession {
+  id              String   @id @default(uuid())
+  searchId        String   @unique
+  customerId      String?
+  anonymousId     String?
+  sessionId       String?
+
+  query           String
+  normalizedQuery String
+
+  resultsCount    Int      @default(0)
+
+  startedAt       DateTime @default(now())
+  lastActivityAt  DateTime @default(now())
+  completedAt     DateTime?
+
+  status          String   @default("ACTIVE") // ACTIVE, COMPLETED, EXPIRED, CONVERTED
+
+  firstProductId  String?
+  lastProductId   String?
+
+  productClickCount Int    @default(0)
+  productViewCount  Int    @default(0)
+  addToCartCount    Int    @default(0)
+  checkoutCount     Int    @default(0)
+  purchaseCount     Int    @default(0)
+
+  converted       Boolean  @default(false)
+  conversionType  String?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  events          SearchEvent[]
+
+  @@map("funnel_search_sessions")
+}
+
+model SearchEvent {
+  id          String   @id @default(uuid())
+  searchId    String
+  session     SearchSession @relation(fields: [searchId], references: [searchId], onDelete: Cascade)
+  
+  customerId  String?
+  anonymousId String?
+  sessionId   String?
+
+  eventType   String // SEARCH, RESULTS_VIEW, PRODUCT_CLICK, PRODUCT_VIEW, ADD_TO_CART, BEGIN_CHECKOUT, PURCHASE
+  
+  productId   String?
+  variantId   String?
+  
+  metadata    Json?
+  
+  timestamp   DateTime @default(now())
+
+  @@map("funnel_search_events")
+}
+
+model CustomerIdentity {
+  id                String   @id @default(uuid())
+  customerId        String   @unique // Internal or Shopify ID
+  shopifyCustomerId String?  @unique
+  email             String?  @unique
+  phone             String?  @unique
+  firstName         String?
+  lastName          String?
+  accountStatus     String   @default("ACTIVE") // ACTIVE, GUEST, INACTIVE
+  
+  // Acquisition (First Touch)
+  firstLandingUrl   String?
+  firstSource       String?
+  firstMedium       String?
+  firstCampaign     String?
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  metrics           CustomerMetric?
+  
+  @@map("customer_identities")
+}
+
+model CustomerMetric {
+  id                 String   @id @default(uuid())
+  customerId         String   @unique
+  identity           CustomerIdentity @relation(fields: [customerId], references: [customerId], onDelete: Cascade)
+  
+  // RFM & LTV
+  totalOrders        Int      @default(0)
+  totalRevenue       Float    @default(0)
+  averageOrderValue  Float    @default(0)
+  lastPurchaseDate   DateTime?
+  totalReturns       Int      @default(0)
+  totalRefunds       Float    @default(0)
+  
+  // Derived Segmentation & Preferences
+  lifecycleStage     String   @default("VISITOR") // VISITOR, NEW, REPEAT, LOYAL, INACTIVE
+  segment            String?  // e.g., "HIGH VALUE + REPEAT CUSTOMER"
+  rfmScore           String?  // e.g., "555"
+  
+  topCategory        String?
+  topMaterial        String?
+  typicalPriceRange  String?
+  preferredSize      String?
+  
+  updatedAt          DateTime @updatedAt
+
+  @@map("customer_metrics")
+}
+
+model OrderReturn {
+  id              String   @id @default(uuid())
+  shopifyReturnId String?  @unique
+  orderId         String
+  customerId      String?
+  status          String
+  refundAmount    Float    @default(0)
+  reason          String?
+  requestedAt     DateTime @default(now())
+  completedAt     DateTime?
+
+  @@map("order_returns")
+}
+
+model ShopifyCustomer {
+  id                String    @id @default(uuid())
+  shopifyId         String    @unique @map("shopify_id")
+  firstName         String?   @map("first_name")
+  lastName          String?   @map("last_name")
+  displayName       String?   @map("display_name")
+  email             String?
+  phone             String?
+  emailSubscribed   Boolean   @default(false) @map("email_subscribed")
+  marketingState    String?   @map("marketing_state")
+  ordersCount       Int       @default(0) @map("orders_count")
+  totalSpent        Float     @default(0.0) @map("total_spent")
+  currency          String    @default("INR")
+  defaultAddress    Json?     @map("default_address")
+  location          String?
+  birthday          String?
+  anniversary       String?
+  gender            String?
+  note              String?
+  tags              String[]
+  metafields        Json?
+  unstructured      Json?
+  rawData           Json?     @map("raw_data")
+  shopifyCreatedAt  DateTime? @map("shopify_created_at")
+  shopifyUpdatedAt  DateTime? @map("shopify_updated_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  // POS / Ornaverse ERP Fields
+  partyId           Int?      @map("party_id")
+  partyCode         String?   @map("party_code")
+  partyName         String?   @map("party_name")
+  posData           Json?     @map("pos_data")
+  posSyncedAt       DateTime? @map("pos_synced_at")
+
+  // SCM / Ornaverse CRM Fields
+  crmCustomerId     Int?      @map("crm_customer_id")
+  crmData           Json?     @map("crm_data")
+  crmSyncedAt       DateTime? @map("crm_synced_at")
+
+  @@index([email])
+  @@index([phone])
+  @@index([displayName])
+  @@index([partyId])
+  @@index([partyCode])
+  @@index([partyName])
+  @@index([crmCustomerId])
+  @@index([shopifyUpdatedAt])
+  @@map("shopify_customers")
+}
+
