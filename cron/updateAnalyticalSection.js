@@ -69,6 +69,7 @@ export async function updateAnalyticalSection() {
     if (redis) {
       try {
         await redis.del("cms:homepage-components:analytical-section");
+        await redis.del("cms:homepage-components:analytical-section:slim"); // trimmed copy the app reads
         await redis.del("cms:homepage-components:trending-categories");
         await redis.del("cms:homepage-components:all");
       } catch (e) {
