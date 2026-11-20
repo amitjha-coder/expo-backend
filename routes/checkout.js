@@ -1496,7 +1496,7 @@ export default async function checkoutRoutes(fastify) {
         userId,
         sessionId,
         draftId,
-        paymentMethod,
+        paymentMethod: verifiedPaymentMethod,
         nectorPoints,
         razorpayOrderId,
         razorpayPaymentId,
