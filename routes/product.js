@@ -490,4 +490,171 @@ export default async function productRoute(fastify) {
       return reply.status(500).send({ error: "Failed to fetch recently viewed products" });
     }
   });
+
+  // =========================================================================
+  // POST /social-proof (Strictly App-Only Data; NEVER mixes website activity)
+  // =========================================================================
+  let appSocialProofCache = { timestamp: 0, maps: null };
+  let mongoClientPromise = null;
+
+  async function getAppMongoDb() {
+    const uri = process.env.LIVE_MONGODB_URI || process.env.MONGODB_URI;
+    if (!uri) return null;
+    try {
+      if (!mongoClientPromise) {
+        const { MongoClient } = await import("mongodb");
+        mongoClientPromise = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 }).connect();
+      }
+      const client = await mongoClientPromise;
+      return client.db("shopify-app");
+    } catch (err) {
+      mongoClientPromise = null;
+      return null;
+    }
+  }
+
+  const normalizeProductId = (id) => {
+    const m = String(id || "").match(/\d+/g);
+    return m ? m[m.length - 1] : "";
+  };
+
+  fastify.post("/social-proof", async (request, reply) => {
+    try {
+      const ids = Array.isArray(request.body?.productIds) ? request.body.productIds : [];
+      const now = Date.now();
+
+      if (!appSocialProofCache.maps || now - appSocialProofCache.timestamp > 5 * 60 * 1000) {
+        const orderMap = {};
+        const cartMap = {};
+        const wishlistMap = {};
+
+        // 1. App Wishlists (PostgreSQL prisma.wishlist from app users)
+        try {
+          const wishlists = await prisma.wishlist.findMany({
+            select: { productId: true }
+          });
+          for (const w of wishlists) {
+            const nid = normalizeProductId(w.productId);
+            if (nid) wishlistMap[nid] = (wishlistMap[nid] || 0) + 1;
+          }
+        } catch (e) {
+          fastify.log.warn("[social-proof] prisma.wishlist count error: " + e.message);
+        }
+
+        // 2. App Carts (PostgreSQL prisma.cart where source starts with 'app' or is android/ios)
+        try {
+          const carts = await prisma.cart.findMany({
+            where: {
+              OR: [
+                { source: { startsWith: 'app' } },
+                { source: 'android' },
+                { source: 'ios' },
+                { context: 'app' }
+              ]
+            },
+            select: { items: true }
+          });
+          for (const c of carts) {
+            let items = c.items;
+            if (typeof items === 'string') {
+              try { items = JSON.parse(items); } catch { items = []; }
+            }
+            if (Array.isArray(items)) {
+              const seenInCart = new Set();
+              for (const it of items) {
+                const nid = normalizeProductId(it?.productId || it?.product_id || it?.merchandise?.product?.id);
+                if (nid && !seenInCart.has(nid)) {
+                  seenInCart.add(nid);
+                  cartMap[nid] = (cartMap[nid] || 0) + 1;
+                }
+              }
+            }
+          }
+        } catch (e) {
+          fastify.log.warn("[social-proof] prisma.cart count error: " + e.message);
+        }
+
+        // 3. App Orders (PostgreSQL prisma.order where order originates from app)
+        try {
+          const orders = await prisma.order.findMany({
+            where: {
+              OR: [
+                { paymentStatus: { in: ['PAID', 'paid', 'success', 'SUCCESS'] } },
+                { status: { in: ['PAID', 'paid', 'success', 'SUCCESS'] } }
+              ]
+            },
+            select: { items: true }
+          });
+          for (const o of orders) {
+            let items = o.items;
+            if (typeof items === 'string') {
+              try { items = JSON.parse(items); } catch { items = []; }
+            }
+            if (Array.isArray(items)) {
+              const seenInOrder = new Set();
+              for (const it of items) {
+                const nid = normalizeProductId(it?.productId || it?.product_id);
+                if (nid && !seenInOrder.has(nid)) {
+                  seenInOrder.add(nid);
+                  orderMap[nid] = (orderMap[nid] || 0) + 1;
+                }
+              }
+            }
+          }
+        } catch (e) {
+          fastify.log.warn("[social-proof] prisma.order count error: " + e.message);
+        }
+
+        // 4. Check MongoDB for app-only tagged carts (STRICTLY excluding web carts)
+        try {
+          const db = await getAppMongoDb();
+          if (db) {
+            const mongoAppCarts = await db.collection('abandoned_carts').find({
+              $or: [
+                { source: { $regex: '^app', $options: 'i' } },
+                { order_source: { $in: ['android', 'ios'] } }
+              ]
+            }, { projection: { items: 1 } }).toArray();
+
+            for (const c of mongoAppCarts) {
+              if (Array.isArray(c.items)) {
+                const seenInCart = new Set();
+                for (const it of c.items) {
+                  const nid = normalizeProductId(it?.productId || it?.product_id);
+                  if (nid && !seenInCart.has(nid)) {
+                    seenInCart.add(nid);
+                    cartMap[nid] = (cartMap[nid] || 0) + 1;
+                  }
+                }
+              }
+            }
+          }
+        } catch (mErr) {
+          // non-fatal
+        }
+
+        appSocialProofCache = {
+          timestamp: now,
+          maps: { orderMap, cartMap, wishlistMap }
+        };
+      }
+
+      const { orderMap, cartMap, wishlistMap } = appSocialProofCache.maps;
+      const counts = {};
+      for (const rawId of ids) {
+        const nid = normalizeProductId(rawId);
+        if (!nid) continue;
+        counts[rawId] = {
+          orders: orderMap[nid] || 0,
+          addToCart: cartMap[nid] || 0,
+          wishlist: wishlistMap[nid] || 0,
+        };
+      }
+
+      return reply.send({ success: true, counts, source: "app-only" });
+    } catch (err) {
+      fastify.log.error("[social-proof] error: " + err.message);
+      return reply.status(500).send({ error: "Failed to fetch social proof", message: err.message });
+    }
+  });
 }

@@ -38,6 +38,24 @@ function getErrorMessage(errors = []) {
   return errors[0]?.message || "Unable to process request";
 }
 
+/**
+ * Shopify parses a bare 10-digit number as North American (+1), so Indian mobiles
+ * typed without a country code were saved as "+1 99673 37489". Send E.164 +91 for
+ * India addresses, and repair already-saved "+1<Indian mobile>" values on read.
+ */
+function normalizeIndianPhone(phone, country) {
+  const raw = String(phone || "").trim();
+  if (!raw) return "";
+  const isIndia = !country || /^(india|in|ind)$/i.test(String(country).trim());
+  if (!isIndia) return raw;
+  const digits = raw.replace(/\D/g, "");
+  let local = null;
+  if (digits.length === 10) local = digits;
+  else if (digits.length === 12 && digits.startsWith("91")) local = digits.slice(2);
+  else if (digits.length === 11 && (digits.startsWith("0") || digits.startsWith("1"))) local = digits.slice(1);
+  return local && /^[6-9]/.test(local) ? `+91${local}` : raw;
+}
+
 function normalizeAddress(address) {
   if (!address) return null;
   return {
@@ -51,7 +69,7 @@ function normalizeAddress(address) {
     province: address.province || "",
     zip: address.zip || "",
     country: address.country || "",
-    phone: address.phone || "",
+    phone: normalizeIndianPhone(address.phone, address.country),
     formatted: Array.isArray(address.formatted) ? address.formatted.filter(Boolean) : [],
   };
 }
@@ -67,7 +85,7 @@ function buildAddressInput(payload = {}) {
     province: payload.province?.trim() || "",
     zip: payload.zip?.trim() || "",
     country: payload.country?.trim() || "",
-    phone: payload.phone?.trim() || "",
+    phone: normalizeIndianPhone(payload.phone, payload.country),
   };
 }
 
@@ -372,7 +390,7 @@ export default async function customerRoutes(fastify) {
           province: body.address.province,
           zip: body.address.zip,
           country: body.address.country,
-          phone: body.address.phone,
+          phone: normalizeIndianPhone(body.address.phone, body.address.country),
           company: body.address.company,
         };
         const { data } = await shopifyAdminRestFetch(`customers/${numericCustomerId}/addresses.json`, {}, { method: "POST", body: { address: addressData } });
@@ -438,7 +456,7 @@ export default async function customerRoutes(fastify) {
           province: body.address.province,
           zip: body.address.zip,
           country: body.address.country,
-          phone: body.address.phone,
+          phone: normalizeIndianPhone(body.address.phone, body.address.country),
           company: body.address.company,
         };
         const { data } = await shopifyAdminRestFetch(`customers/${numericCustomerId}/addresses/${numericAddressId}.json`, {}, { method: "PUT", body: { address: addressData } });
