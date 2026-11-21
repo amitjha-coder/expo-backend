@@ -1097,7 +1097,7 @@ export default async function customerRoutes(fastify) {
     try {
       const { EntityId, partyId, phone, mobile } = request.body || {};
       const targetPartyNum = partyId ? Number(partyId) : null;
-      const validPartyId = targetPartyNum && !isNaN(targetPartyNum) && Number.isInteger(targetPartyNum) ? targetPartyNum : null;
+      const validPartyId = targetPartyNum && !isNaN(targetPartyNum) && Number.isInteger(targetPartyNum) && targetPartyNum > 0 && targetPartyNum <= 2147483647 ? targetPartyNum : null;
 
       const cleanPhone = (phone || mobile) ? String(phone || mobile).replace(/\D/g, "").slice(-10) : null;
 
@@ -1333,7 +1333,7 @@ export default async function customerRoutes(fastify) {
         customerOrConditions.push({ email: { contains: searchText, mode: "insensitive" } });
         customerOrConditions.push({ phone: { contains: searchText, mode: "insensitive" } });
         const numId = parseInt(searchText, 10);
-        if (!isNaN(numId)) {
+        if (!isNaN(numId) && numId > 0 && numId <= 2147483647) {
           customerOrConditions.push({ partyId: numId });
         }
       }
@@ -1341,7 +1341,7 @@ export default async function customerRoutes(fastify) {
         customerOrConditions.push({ shopifyId: String(customerId) });
         customerOrConditions.push({ id: String(customerId) });
         const numCid = parseInt(customerId, 10);
-        if (!isNaN(numCid)) {
+        if (!isNaN(numCid) && numCid > 0 && numCid <= 2147483647) {
           customerOrConditions.push({ partyId: numCid });
         }
       }
