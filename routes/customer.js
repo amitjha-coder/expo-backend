@@ -3,6 +3,13 @@ import { prisma } from "../utils/prisma.js";
 import { posSyncState, runPosCustomerSync, isPlaceholderCustomerName, getOrnaverseToken } from "../utils/posCustomerSync.js";
 import { crmSyncState, runCrmCustomerSync, retrieveCrmCustomer } from "../utils/crmCustomerSync.js";
 import { zohoSyncState, runZohoCustomerSync } from "../utils/zohoCustomerSync.js";
+import {
+  getOrderStatusDb,
+  getClickPostTrackingUrl,
+  resolveOrderStageStatus,
+  resolveOrderTrackingInfo,
+} from "../utils/orderStatusHelper.js";
+import { findInvoiceForOrder, findInvoicesForOrders, getOrderSpecs } from "../utils/ornaverseInvoice.js";
 
 const ADDRESS_FIELDS = `
   id
@@ -587,18 +594,80 @@ export default async function customerRoutes(fastify) {
         }
       }
 
+      // Fetch custom order statuses from MongoDB (synced from ERP / ClickPost / WebEngage webhooks)
+      const orderNumbers = ordersRaw.map((o) => String(o.order_number || o.name || "").replace(/^[#\s]+/, "").trim()).filter(Boolean);
+      const customStatusesMap = {};
+      try {
+        const db = await getOrderStatusDb();
+        if (db && orderNumbers.length > 0) {
+          const customStatuses = await db.collection("order_statuses").find({
+            $or: [
+              { orderNumber: { $in: orderNumbers } },
+              { documentNo: { $in: orderNumbers.map((n) => `#${n}`).concat(orderNumbers) } },
+            ],
+          }).toArray();
+          customStatuses.forEach((cs) => {
+            const num = String(cs.orderNumber || cs.documentNo || "").replace(/^[#\s]+/, "").trim();
+            if (num) customStatusesMap[num] = cs;
+          });
+        }
+      } catch (dbErr) {
+        fastify.log.warn("[Backend /customer/orders] Custom order status lookup failed (non-fatal):", dbErr.message);
+      }
+
+      // OrnaVerse invoices for all listed orders in one batch call (non-fatal)
+      let invoicesByOrderId = new Map();
+      try {
+        invoicesByOrderId = await findInvoicesForOrders(ordersRaw.filter((o) => !o.cancelled_at).map((o) => o.id));
+      } catch (invErr) {
+        fastify.log.warn("[Backend /customer/orders] Invoice batch lookup failed (non-fatal):", invErr.message);
+      }
+
+      const isInsuranceItem = (item) =>
+        (item?.name || "").toLowerCase().includes("insurance") || String(item?.variant_id || "") === "47709366026458";
+      const propValue = (props, key) =>
+        (Array.isArray(props) ? props.find((p) => (p.name || p.key) === key)?.value : props?.[key]) || null;
+
       const orders = ordersRaw.map((order, index) => {
         const repItem = representativeItems[index];
+        const orderNumStr = String(order.order_number || order.name || "").replace(/^[#\s]+/, "").trim();
+        const customStatus = customStatusesMap[orderNumStr] || null;
+        const { finalStatus, customStatusText, isCancelled } = resolveOrderStageStatus(order, customStatus);
+
         return {
           id: order.admin_graphql_api_id,
-          orderNumber: order.name,
+          orderNumber: orderNumStr || order.name,
           customerEmail: order.customer?.email || "",
           date: new Date(order.processed_at).toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' }),
-          status: order.fulfillment_status === 'fulfilled' ? 'Delivered' : 
-                  order.fulfillment_status === 'partial' ? 'In Transit' : 'Processing',
+          processedAt: order.processed_at,
+          status: finalStatus,
+          customStatus,
+          reason_status_description: customStatusText || null,
+          erpStatus: customStatus?.reason_status_description || null,
+          documentDate: customStatus?.documentDate || null,
+          cancelledAt: order.cancelled_at || null,
+          cancelReason: order.cancel_reason || null,
+          fulfillmentStatus: order.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
+          financialStatus: order.financial_status || 'PENDING',
           amount: new Intl.NumberFormat('en-IN', { style: 'currency', currency: order.currency }).format(order.total_price),
           product: repItem?.name || "Jewelry Item",
-          image: (repItem?.product_id && productImages[repItem.product_id]) ? productImages[repItem.product_id] : "/images/product/1.jpg"
+          image: propValue(repItem?.properties, '_byj_preview') || ((repItem?.product_id && productImages[repItem.product_id]) ? productImages[repItem.product_id] : "/images/product/1.jpg"),
+          lineItems: [...(order.line_items || [])]
+            .filter((item) => !propValue(item.properties, '_byj_parent') && !(propValue(item.properties, '_byj_group_id') && !propValue(item.properties, '_byj_preview')))
+            .map((item) => ({
+              title: item.name || item.title,
+              quantity: item.quantity,
+              price: { amount: item.price, currencyCode: order.currency },
+              image: (item.product_id && productImages[item.product_id]) ? productImages[item.product_id] : "/images/product/1.jpg",
+              product_id: item.product_id,
+              variantId: item.variant_id,
+              sku: item.sku,
+              properties: item.properties,
+            })),
+          isInsured: (order.line_items || []).some(isInsuranceItem),
+          invoice: invoicesByOrderId.has(String(order.id))
+            ? { available: true, ...invoicesByOrderId.get(String(order.id)) }
+            : { available: false },
         };
       });
 
@@ -673,13 +742,93 @@ export default async function customerRoutes(fastify) {
         }
       }
 
+      const orderNumStr = String(orderRaw.order_number || orderRaw.name || "").replace(/^[#\s]+/, "").trim();
+      let customStatus = null;
+      try {
+        const db = await getOrderStatusDb();
+        if (db && orderNumStr) {
+          const queryCriteria = [
+            { orderNumber: orderNumStr },
+            { documentNo: `#${orderNumStr}` },
+            { documentNo: orderNumStr },
+          ];
+          const wf = await db.collection("order_workflows").findOne({
+            $or: [
+              { orderNumber: `#${orderNumStr}` },
+              { orderNumber: orderNumStr },
+              ...(orderRaw.id ? [{ orderId: Number(orderRaw.id) }] : []),
+            ],
+          });
+          if (wf?.documentNo) {
+            queryCriteria.push({ documentNo: wf.documentNo });
+          }
+          customStatus = await db.collection("order_statuses").findOne({ $or: queryCriteria });
+        }
+      } catch (dbErr) {
+        fastify.log.warn("[Backend /customer/orders/:id] Custom status lookup failed (non-fatal):", dbErr.message);
+      }
+
+      const stageResolved = resolveOrderStageStatus(orderRaw, customStatus);
+      const { trackingInfo, cpId, finalStatus } = resolveOrderTrackingInfo(
+        orderRaw,
+        customStatus,
+        orderNumStr,
+        stageResolved.finalStatus,
+        stageResolved.isReverse
+      );
+
+      let invoice = { available: false };
+      let specs = null;
+      if (!stageResolved.isCancelled && orderRaw.id) {
+        let foundInv = null;
+        try {
+          foundInv = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
+          if (foundInv) {
+            invoice = { available: true, documentNo: foundInv.documentNo, documentDate: foundInv.documentDate };
+          }
+        } catch (invErr) {
+          fastify.log.warn("[Backend /customer/orders/:id] Invoice lookup failed (non-fatal):", invErr.message);
+        }
+        try {
+          specs = await getOrderSpecs(orderRaw.id, orderRaw.order_number, foundInv);
+        } catch (specErr) {
+          fastify.log.warn("[Backend /customer/orders/:id] Specs lookup failed (non-fatal):", specErr.message);
+        }
+      }
+
       const order = {
         id: orderRaw.admin_graphql_api_id,
-        orderNumber: orderRaw.name,
+        orderNumber: orderNumStr || orderRaw.name,
         customerEmail: orderRaw.customer?.email || "",
         processedAt: orderRaw.processed_at,
-        fulfillmentStatus: orderRaw.fulfillment_status || 'UNFULFILLED',
+        cancelledAt: orderRaw.cancelled_at || null,
+        cancelReason: orderRaw.cancel_reason || null,
+        status: finalStatus,
+        customStatus: customStatus || null,
+        reason_status_description: stageResolved.customStatusText || null,
+        erpStatus: customStatus?.reason_status_description || null,
+        invoice,
+        specs,
+        documentDate: customStatus?.documentDate || null,
+        statusHistory: customStatus?.history || [],
+        trackingInfo,
+        isReverse: stageResolved.isReverse,
+        fulfillmentStatus: orderRaw.fulfillment_status || (stageResolved.isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
+        fulfillments: (orderRaw.fulfillments || []).map((f) => {
+          const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
+          const fulfillmentCpId = cpId || f.courier_partner_id || null;
+          return {
+            id: f.id,
+            status: f.status,
+            trackingCompany: f.tracking_company,
+            trackingNumber: f.tracking_number,
+            trackingNumbers: f.tracking_numbers || (f.tracking_number ? [f.tracking_number] : []),
+            trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId) : f.tracking_url,
+            trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : [])),
+          };
+        }),
         financialStatus: orderRaw.financial_status || 'PENDING',
+        paymentMethods: (orderRaw.payment_gateway_names || []).filter(Boolean),
         totalPrice: { amount: orderRaw.total_price, currencyCode: orderRaw.currency },
         subtotalPrice: { amount: orderRaw.subtotal_price, currencyCode: orderRaw.currency },
         totalTax: { amount: orderRaw.total_tax, currencyCode: orderRaw.currency },
@@ -703,6 +852,7 @@ export default async function customerRoutes(fastify) {
           product_id: item.product_id,
           variantId: item.variant_id,
           variantTitle: item.variant_title,
+          sku: item.sku,
           properties: item.properties
         }))
       };
