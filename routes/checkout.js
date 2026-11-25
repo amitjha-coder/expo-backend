@@ -5,7 +5,7 @@ import { shopifyAdminFetch, shopifyAdminRestFetch } from "../utils/shopify.js";
 import { validateCouponCode } from "../utils/couponValidator.js";
 import { validateNectorPoints } from "../utils/nectorValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
-import { createPhonePePayment, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
+import { createPhonePePayment, createPhonePeSdkOrder, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
 import fs from 'fs';
 
 // TRIGGER DEPLOYMENT: Push the 20% partial COD math and Custom Line Item Variant ID omission fixes.
@@ -1549,20 +1549,32 @@ export default async function checkoutRoutes(fastify) {
 
       const merchantOrderId = `LCRAPP_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
       const amountInPaise = toSubunits(paymentMethod.prepaidAmount);
-      const redirectUrl = phonePeReturnUrl(request, body, merchantOrderId);
+      const isSdkMode = body?.mode === "sdk";
+      const redirectUrl = isSdkMode ? null : phonePeReturnUrl(request, body, merchantOrderId);
 
-      console.log(`[PhonePe App Order] ${merchantOrderId} amount=${amountInPaise} paise partialCod=${isPartialCod}`);
+      console.log(`[PhonePe App Order] ${merchantOrderId} amount=${amountInPaise} paise partialCod=${isPartialCod} mode=${isSdkMode ? "sdk" : "web"}`);
 
-      const phonePe = await createPhonePePayment({
-        merchantOrderId,
-        amountInPaise,
-        redirectUrl,
-        message: isPartialCod ? "Lucira Partial COD Advance" : "Lucira Jewelry Order",
-        upiOnly: !isPartialCod,
-        phoneNumber: customerPhone,
-      });
+      const phonePe = isSdkMode
+        ? await createPhonePeSdkOrder({
+            merchantOrderId,
+            amountInPaise,
+            message: isPartialCod ? "Lucira Partial COD Advance" : "Lucira Jewelry Order",
+            upiOnly: !isPartialCod,
+            phoneNumber: customerPhone,
+          })
+        : await createPhonePePayment({
+            merchantOrderId,
+            amountInPaise,
+            redirectUrl,
+            message: isPartialCod ? "Lucira Partial COD Advance" : "Lucira Jewelry Order",
+            upiOnly: !isPartialCod,
+            phoneNumber: customerPhone,
+          });
 
-      if (!phonePe?.redirectUrl) {
+      if (isSdkMode && (!phonePe?.orderId || !phonePe?.token || !phonePe?.merchantId)) {
+        throw new Error("PhonePe did not return an SDK order token");
+      }
+      if (!isSdkMode && !phonePe?.redirectUrl) {
         throw new Error("PhonePe did not return a checkout URL");
       }
 
@@ -1593,8 +1605,13 @@ export default async function checkoutRoutes(fastify) {
       });
 
       return reply.send({
+        mode: isSdkMode ? "sdk" : "web",
         merchantOrderId,
-        redirectUrl: phonePe.redirectUrl,
+        orderId: phonePe.orderId || null,
+        token: phonePe.token || null,
+        merchantId: phonePe.merchantId || null,
+        environment: phonePe.environment || null,
+        redirectUrl: phonePe.redirectUrl || null,
         returnUrl: redirectUrl,
         draftId: draftOrder.id,
         amount: amountInPaise,

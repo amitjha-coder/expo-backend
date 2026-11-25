@@ -18,6 +18,9 @@ export function getPhonePeConfig() {
   const clientSecret = String(
     process.env.PHONEPE_CLIENT_SECRET || process.env.PHONEPE_PROD_CLIENT_SECRET || process.env.PHONEPE_SANDBOX_CLIENT_SECRET || ""
   ).trim();
+  const merchantId = String(
+    process.env.PHONEPE_MERCHANT_ID || process.env.PHONEPE_PROD_MERCHANT_ID || process.env.PHONEPE_SANDBOX_MERCHANT_ID || ""
+  ).trim();
   const clientVersion = parseInt(
     process.env.PHONEPE_CLIENT_VERSION || process.env.PHONEPE_PROD_CLIENT_VERSION || process.env.PHONEPE_SANDBOX_CLIENT_VERSION || "1",
     10
@@ -33,6 +36,7 @@ export function getPhonePeConfig() {
   return {
     clientId,
     clientSecret,
+    merchantId,
     clientVersion,
     isProd,
     env: isProd ? "production" : "sandbox",
@@ -40,6 +44,7 @@ export function getPhonePeConfig() {
       ? `${baseUrl}/apis/identity-manager/v1/oauth/token`
       : `${baseUrl}/apis/pg-sandbox/v1/oauth/token`,
     payUrl: isProd ? `${baseUrl}/apis/pg/checkout/v2/pay` : `${baseUrl}/apis/pg-sandbox/checkout/v2/pay`,
+    sdkOrderUrl: isProd ? `${baseUrl}/apis/pg/checkout/v2/sdk/order` : `${baseUrl}/apis/pg-sandbox/checkout/v2/sdk/order`,
     statusUrl: isProd ? `${baseUrl}/apis/pg/checkout/v2/order` : `${baseUrl}/apis/pg-sandbox/checkout/v2/order`,
   };
 }
@@ -96,42 +101,49 @@ function toPhonePePhone(phoneNumber) {
   return null;
 }
 
-/**
- * Create a Standard Checkout session. Full payments are UPI-only (cards / net banking
- * go through Razorpay); the Partial COD advance allows UPI, cards and net banking —
- * the website's rules.
- * Returns PhonePe's { orderId, state, expireAt, redirectUrl }.
- */
-export async function createPhonePePayment({
+function buildPhonePeOrderPayload({
   merchantOrderId,
   amountInPaise,
-  redirectUrl,
+  redirectUrl = null,
   message = "Lucira Jewelry Order",
   upiOnly = true,
   phoneNumber = null,
 }) {
-  const token = await getPhonePeToken();
-  const config = getPhonePeConfig();
+  const paymentFlow = {
+    type: "PG_CHECKOUT",
+    message,
+    paymentModeConfig: {
+      version: "V2",
+      enabledPaymentModes: upiOnly
+        ? [{ type: "UPI" }]
+        : [{ type: "UPI" }, { type: "CARD" }, { "type": "NET_BANKING" }],
+    },
+  };
+  if (redirectUrl) {
+    paymentFlow.merchantUrls = { redirectUrl };
+  }
 
   const payload = {
     merchantOrderId,
     amount: amountInPaise,
     expireAfter: 1200,
-    paymentFlow: {
-      type: "PG_CHECKOUT",
-      message,
-      merchantUrls: { redirectUrl },
-      paymentModeConfig: {
-        version: "V2",
-        enabledPaymentModes: upiOnly
-          ? [{ type: "UPI" }]
-          : [{ type: "UPI" }, { type: "CARD" }, { type: "NET_BANKING" }],
-      },
-    },
+    paymentFlow,
   };
 
   const phone = toPhonePePhone(phoneNumber);
   if (phone) payload.prefillUserLoginDetails = { phoneNumber: phone };
+  return payload;
+}
+
+/**
+ * Create a Web Standard Checkout session (redirectUrl). Kept for backwards
+ * compatibility with WebView/older app builds.
+ * Returns PhonePe's { orderId, state, expireAt, redirectUrl }.
+ */
+export async function createPhonePePayment(params) {
+  const token = await getPhonePeToken();
+  const config = getPhonePeConfig();
+  const payload = buildPhonePeOrderPayload(params);
 
   const response = await fetch(config.payUrl, {
     method: "POST",
@@ -145,6 +157,35 @@ export async function createPhonePePayment({
     throw new Error(data?.message || data?.error || `PhonePe payment initialization failed (${response.status})`);
   }
   return data;
+}
+
+/**
+ * Create a Mobile SDK Standard Checkout v2 order token (/checkout/v2/sdk/order)
+ * for `react-native-phonepe-pg`.
+ * Returns PhonePe's { orderId, state, expireAt, token }.
+ */
+export async function createPhonePeSdkOrder(params) {
+  const token = await getPhonePeToken();
+  const config = getPhonePeConfig();
+  if (!config.merchantId) {
+    throw Object.assign(new Error("PhonePe merchantId is not configured (PHONEPE_MERCHANT_ID missing)"), {
+      statusCode: 503,
+    });
+  }
+  const payload = buildPhonePeOrderPayload({ ...params, redirectUrl: null });
+
+  const response = await fetch(config.sdkOrderUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `O-Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.error("[PhonePe] SDK order error:", response.status, data);
+    throw new Error(data?.message || data?.error || `PhonePe SDK order creation failed (${response.status})`);
+  }
+  return { ...data, merchantId: config.merchantId, environment: config.isProd ? "PRODUCTION" : "SANDBOX" };
 }
 
 /** Order status by merchantOrderId. `state` is PENDING | COMPLETED | FAILED; `amount` is in paise. */
