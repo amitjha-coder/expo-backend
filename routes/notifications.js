@@ -28,7 +28,7 @@ export default async function notificationsRoute(fastify, options) {
 
   // 2. Send push notification to all users
   fastify.post("/send-all", async (request, reply) => {
-    const { title, body, url, expiryTime } = request.body;
+    const { title, body, url, expiryTime, type, forceUpdate, data: extraData } = request.body;
 
     if (!title || !body) {
       return reply.status(400).send({ error: "Title and body are required" });
@@ -52,6 +52,13 @@ export default async function notificationsRoute(fastify, options) {
       }
 
       // Expo accepts up to 100 messages at a time
+      const payloadData = {
+        ...(extraData && typeof extraData === "object" ? extraData : {}),
+        url: url || extraData?.url || null,
+        ...(type ? { type } : {}),
+        ...(forceUpdate !== undefined ? { forceUpdate: Boolean(forceUpdate) } : {}),
+      };
+
       const messages = pushTokens.map(token => ({
         to: token,
         sound: 'default',
@@ -59,7 +66,7 @@ export default async function notificationsRoute(fastify, options) {
         body: body,
         channelId: 'default',
         priority: 'high',
-        data: { url: url || null },
+        data: payloadData,
       }));
 
       const chunks = [];

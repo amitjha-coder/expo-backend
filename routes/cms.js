@@ -1,6 +1,7 @@
 import { prisma } from "../utils/prisma.js";
 import redis from "../utils/redisClient.js";
 import { formatProductForFrontend } from "../utils/productFormatter.js";
+import { slimAnalyticalSection } from "../utils/slimAnalyticalSection.js";
 
 export default async function cmsRoute(fastify) {
   fastify.get("/styled-videos", async (request, reply) => {
@@ -77,8 +78,13 @@ export default async function cmsRoute(fastify) {
 
   fastify.get("/homepage-components", async (request, reply) => {
     try {
-      const { id, refresh } = request.query;
-      const cacheKey = id ? `cms:homepage-components:${id}` : "cms:homepage-components:all";
+      const { id, refresh, full } = request.query;
+      // analytical-section is sent slimmed (see utils/slimAnalyticalSection.js) under its own
+      // cache key, so an old full-size cached copy is never served; ?full=true skips the trim.
+      const slimAnalytical = id === "analytical-section" && full !== "true";
+      const cacheKey = id
+        ? `cms:homepage-components:${id}${slimAnalytical ? ":slim" : ""}`
+        : "cms:homepage-components:all";
 
       if (redis) {
         if (refresh === 'true') {
@@ -139,6 +145,10 @@ export default async function cmsRoute(fastify) {
             fastify.log.error("Error fetching dynamic viewed products:", analyticsError);
             // Fallback to static data from DB
           }
+        }
+
+        if (slimAnalytical) {
+          sendData = { ...sendData, data: slimAnalyticalSection(sendData.data) };
         }
 
         if (redis) { try { await redis.setex(cacheKey, 86400, JSON.stringify(sendData)); } catch (e) {} }

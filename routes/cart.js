@@ -38,11 +38,13 @@ function formatCartForFrontend(cart) {
 
     const itemPrice = isFree ? "0" : String(item.price || item.finalPrice || 0);
 
+    const isItemInStock = item.inStock !== false && item.inStock !== "false";
+
     return {
       node: {
-        id: item.id || `${item.variantId}_${item.inStock !== false ? 'instock' : 'mto'}`,
+        id: `${item.variantId}_${isItemInStock ? 'instock' : 'mto'}`,
         quantity: item.quantity || 1,
-        inStock: item.inStock !== undefined ? item.inStock : true,
+        inStock: isItemInStock,
         diamondTotalPcs: item.diamondTotalPcs || 0,
         diamondCharges: item.diamondCharges || 0,
         makingCharges: item.makingCharges || 0,
@@ -58,6 +60,7 @@ function formatCartForFrontend(cart) {
           id: item.variantId,
           sku: item.sku || "",
           title: item.variantTitle || item.title || "Product",
+          inStock: isItemInStock,
           price: { amount: itemPrice, currencyCode: "INR" },
           compareAtPrice: { amount: String(item.compareAtPrice || item.comparePrice || item.price || 0), currencyCode: "INR" },
           comparePrice: { amount: String(item.comparePrice || item.compareAtPrice || item.price || 0), currencyCode: "INR" },
@@ -67,14 +70,14 @@ function formatCartForFrontend(cart) {
             { name: "Size", value: item.size ? String(item.size) : "" }
           ],
           product: {
-            id: item.productId || item.id,
+            id: item.productId || item.shopifyId || item.id,
             title: item.title || "Product",
             handle: item.handle || "product",
-            inStock: item.inStock !== undefined ? item.inStock : true,
+            inStock: isItemInStock,
             availableSizes: item.availableSizes || [],
             productType: item.productType || item.type || ""
           },
-          variantInStock: Boolean(item.variantInStock)
+          variantInStock: item.variantInStock !== undefined ? Boolean(item.variantInStock) : isItemInStock
         }
       }
     };
@@ -254,7 +257,6 @@ async function syncFreeGiftQuantity(cart, passedOffer = null) {
   cart.items[giftIndex].properties = {
     ...(cart.items[giftIndex].properties || {}),
     _is_free_gift: "true",
-    is_free_gift: "true",
   };
 }
 
@@ -543,15 +545,9 @@ export default async function cartRoutes(fastify) {
     if (!Array.isArray(cart.items)) cart.items = [];
 
     const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
+    const isBoolTrue = (v) => v === true || v === "true" || v === 1 || v === "1";
     const targetVid = normalizeVid(product.variantId);
-
-    const existingIndex = cart.items.findIndex(i => {
-      const matchVid = normalizeVid(i.variantId) === targetVid;
-      const itemInStock = i.inStock !== undefined ? Boolean(i.inStock) : true;
-      const productInStock = product.inStock !== undefined ? Boolean(product.inStock) : true;
-      const matchStock = itemInStock === productInStock;
-      return matchVid && matchStock;
-    });
+    const productInStock = product.inStock !== undefined ? isBoolTrue(product.inStock) : true;
     const incomingQty = Math.max(1, Number(product.quantity || 1));
 
     const isFreeGift = Boolean(
@@ -561,27 +557,109 @@ export default async function cartRoutes(fastify) {
       (Array.isArray(product.customAttributes) && product.customAttributes.some(a => (a.key === "_is_free_gift" || a.key === "is_free_gift") && String(a.value).toLowerCase() === "true"))
     );
 
-    if (existingIndex > -1) {
-      cart.items[existingIndex].order_source = resolvedOrderSource;
-      cart.items[existingIndex].orderSource = resolvedOrderSource;
-      if (isFreeGift) {
-        cart.items[existingIndex].quantity = incomingQty;
-      } else if (product.inStock) {
-        // Enforce max quantity of 1 for in-stock items
-        cart.items[existingIndex].quantity = 1;
-      } else if (!product.fromCart) {
-        // For made-to-order, increment only if it's a normal add to cart (not from edit mode)
-        cart.items[existingIndex].quantity += incomingQty;
+    const inStockIndex = cart.items.findIndex(i =>
+      normalizeVid(i.variantId) === targetVid && (i.inStock === undefined || isBoolTrue(i.inStock))
+    );
+    const mtoIndex = cart.items.findIndex(i =>
+      normalizeVid(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
+    );
+
+    if (isFreeGift) {
+      const existingFreeIdx = cart.items.findIndex(i => normalizeVid(i.variantId) === targetVid);
+      if (existingFreeIdx > -1) {
+        cart.items[existingFreeIdx].order_source = resolvedOrderSource;
+        cart.items[existingFreeIdx].orderSource = resolvedOrderSource;
+        cart.items[existingFreeIdx].quantity = incomingQty;
+      } else {
+        cart.items.unshift(stripCartItemHeavyFields({
+          ...product,
+          order_source: resolvedOrderSource,
+          orderSource: resolvedOrderSource,
+          quantity: incomingQty,
+          variantInStock: Boolean(productInStock),
+          addedAt: new Date().toISOString()
+        }));
+      }
+    } else if (productInStock) {
+      if (inStockIndex > -1) {
+        // 1 qty is already in stock in the cart — any additional qty creates/increments a separate Made to Order item
+        cart.items[inStockIndex].quantity = 1;
+        cart.items[inStockIndex].inStock = true;
+        cart.items[inStockIndex].order_source = resolvedOrderSource;
+        cart.items[inStockIndex].orderSource = resolvedOrderSource;
+
+        if (!product.fromCart) {
+          if (mtoIndex > -1) {
+            cart.items[mtoIndex].quantity = Number(cart.items[mtoIndex].quantity || 1) + incomingQty;
+            cart.items[mtoIndex].order_source = resolvedOrderSource;
+            cart.items[mtoIndex].orderSource = resolvedOrderSource;
+          } else {
+            const mtoItem = stripCartItemHeavyFields({
+              ...product,
+              inStock: false,
+              variantInStock: true,
+              order_source: resolvedOrderSource,
+              orderSource: resolvedOrderSource,
+              quantity: incomingQty,
+              addedAt: new Date().toISOString()
+            });
+            cart.items.splice(inStockIndex, 0, mtoItem);
+          }
+        }
+      } else {
+        // First 1 unit goes to In-Stock
+        const inStockItem = stripCartItemHeavyFields({
+          ...product,
+          inStock: true,
+          variantInStock: true,
+          order_source: resolvedOrderSource,
+          orderSource: resolvedOrderSource,
+          quantity: 1,
+          addedAt: new Date().toISOString()
+        });
+        cart.items.unshift(inStockItem);
+
+        // Any quantity beyond 1 splits into a separate Made to Order item
+        if (incomingQty > 1) {
+          const extraMtoQty = incomingQty - 1;
+          const currentMtoIdx = cart.items.findIndex(i =>
+            normalizeVid(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
+          );
+          if (currentMtoIdx > -1) {
+            cart.items[currentMtoIdx].quantity = Number(cart.items[currentMtoIdx].quantity || 1) + extraMtoQty;
+          } else {
+            const mtoItem = stripCartItemHeavyFields({
+              ...product,
+              inStock: false,
+              variantInStock: true,
+              order_source: resolvedOrderSource,
+              orderSource: resolvedOrderSource,
+              quantity: extraMtoQty,
+              addedAt: new Date().toISOString()
+            });
+            cart.items.unshift(mtoItem);
+          }
+        }
       }
     } else {
-      cart.items.unshift(stripCartItemHeavyFields({ 
-        ...product, 
-        order_source: resolvedOrderSource,
-        orderSource: resolvedOrderSource,
-        quantity: isFreeGift ? incomingQty : (product.inStock ? 1 : incomingQty),
-        variantInStock: Boolean(product.inStock),
-        addedAt: new Date().toISOString()
-      }));
+      // Variant itself is Made to Order
+      if (mtoIndex > -1) {
+        cart.items[mtoIndex].order_source = resolvedOrderSource;
+        cart.items[mtoIndex].orderSource = resolvedOrderSource;
+        if (!product.fromCart) {
+          cart.items[mtoIndex].quantity = Number(cart.items[mtoIndex].quantity || 1) + incomingQty;
+        }
+      } else {
+        cart.items.unshift(stripCartItemHeavyFields({
+          ...product,
+          inStock: false,
+          variantInStock: false,
+          order_source: resolvedOrderSource,
+          orderSource: resolvedOrderSource,
+          quantity: incomingQty,
+          addedAt: new Date().toISOString()
+        }));
+      }
     }
 
     syncInsuranceQuantity(cart);
@@ -654,7 +732,7 @@ export default async function cartRoutes(fastify) {
 
   // POST /api/cart/update
   fastify.post('/update', async (request, reply) => {
-    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, price, finalPrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, context = 'storefront', source } = request.body;
+    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, color, image, price, finalPrice, compareAtPrice, comparePrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, context = 'storefront', source } = request.body;
 
     const lookupQuery = buildCartQuery(userId, sessionId, context);
     const cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
@@ -664,17 +742,21 @@ export default async function cartRoutes(fastify) {
       if (!Array.isArray(cart.items)) cart.items = [];
 
       const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
+      const isBoolTrue = (v) => v === true || v === "true" || v === 1 || v === "1";
       const targetVid = normalizeVid(currentVariantId);
       const itemIndex = cart.items.findIndex(i => {
         const matchVid = normalizeVid(i.variantId) === targetVid;
         if (currentInStock !== undefined) {
-           const itemInStock = i.inStock !== undefined ? Boolean(i.inStock) : true;
-           const targetInStock = Boolean(currentInStock);
+           const itemInStock = i.inStock !== undefined ? isBoolTrue(i.inStock) : true;
+           const targetInStock = isBoolTrue(currentInStock);
            return matchVid && itemInStock === targetInStock;
         }
         return matchVid;
       });
       if (itemIndex > -1) {
+        const currentItem = cart.items[itemIndex];
+        const wasItemInStock = currentItem.inStock !== undefined ? isBoolTrue(currentItem.inStock) : true;
+
         let fNextVid = nextVariantId;
         let fSize = size;
         let fPrice = price;
@@ -685,8 +767,8 @@ export default async function cartRoutes(fastify) {
         let fDPcs = diamondTotalPcs;
         let fDCarat = diamondCarat;
 
-        if (!fNextVid && size && cart.items[itemIndex].variantOptions) {
-          const opt = cart.items[itemIndex].variantOptions.find(v => String(v.size) === String(size));
+        if (!fNextVid && size && currentItem.variantOptions) {
+          const opt = currentItem.variantOptions.find(v => String(v.size) === String(size));
           if (opt) {
             fNextVid = opt.variantId;
             fSize = opt.size;
@@ -700,57 +782,118 @@ export default async function cartRoutes(fastify) {
           }
         }
 
+        const effectiveNextVid = normalizeVid(fNextVid || currentItem.variantId);
+        const variantChanged = effectiveNextVid !== targetVid;
+
         if (fNextVid) {
-          const isItemInStock = cart.items[itemIndex].inStock === true || cart.items[itemIndex].inStock === "true";
-          const variantChanged = fNextVid !== cart.items[itemIndex].variantId;
-
-          cart.items[itemIndex].variantId = fNextVid;
-          cart.items[itemIndex].size = fSize;
-          cart.items[itemIndex].price = fPrice;
-          if (finalPrice !== undefined) cart.items[itemIndex].finalPrice = finalPrice;
-          else if (fPrice !== undefined) cart.items[itemIndex].finalPrice = fPrice;
-          cart.items[itemIndex].variantTitle = fVTitle;
-          cart.items[itemIndex].sku = fSku;
-
-          // If an IN-STOCK item changes size/variant, it becomes MADE-TO-ORDER (unless explicitly marked true again)
-          if (isItemInStock && variantChanged && fInStock === undefined) {
-            cart.items[itemIndex].inStock = false;
-          } else {
-            cart.items[itemIndex].inStock = fInStock !== undefined ? fInStock : cart.items[itemIndex].inStock;
-          }
-
-          if (fGWeight !== undefined) cart.items[itemIndex].goldWeight = fGWeight;
-          if (fDPcs !== undefined) cart.items[itemIndex].diamondTotalPcs = fDPcs;
-          if (fDCarat !== undefined) cart.items[itemIndex].diamondCarat = fDCarat;
-          if (leadTime !== undefined) cart.items[itemIndex].leadTime = leadTime;
-          if (estDelivery !== undefined) cart.items[itemIndex].estDelivery = estDelivery;
-        }
-        if (fInStock !== undefined && !fNextVid) {
-          cart.items[itemIndex].inStock = fInStock;
+          currentItem.variantId = fNextVid;
+          if (fSize !== undefined) currentItem.size = fSize;
+          if (color !== undefined) currentItem.color = color;
+          if (image !== undefined) currentItem.image = image;
+          if (fPrice !== undefined) currentItem.price = fPrice;
+          if (finalPrice !== undefined) currentItem.finalPrice = finalPrice;
+          else if (fPrice !== undefined) currentItem.finalPrice = fPrice;
+          if (compareAtPrice !== undefined) currentItem.compareAtPrice = compareAtPrice;
+          if (comparePrice !== undefined) currentItem.comparePrice = comparePrice;
+          if (fVTitle !== undefined) currentItem.variantTitle = fVTitle;
+          if (fSku !== undefined) currentItem.sku = fSku;
+          if (fGWeight !== undefined) currentItem.goldWeight = fGWeight;
+          if (fDPcs !== undefined) currentItem.diamondTotalPcs = fDPcs;
+          if (fDCarat !== undefined) currentItem.diamondCarat = fDCarat;
+          if (leadTime !== undefined) currentItem.leadTime = leadTime;
+          if (estDelivery !== undefined) currentItem.estDelivery = estDelivery;
         }
 
-        if (quantity !== undefined) {
-          let newQty = Math.max(1, Number(quantity || 1));
-          const isItemInStock = cart.items[itemIndex].inStock === true || cart.items[itemIndex].inStock === "true";
-          const isItemFreeGift = Boolean(
-            cart.items[itemIndex].isFreeGift === true ||
-            cart.items[itemIndex].properties?._is_free_gift === "true" ||
-            cart.items[itemIndex].properties?.is_free_gift === "true"
+        const newQty = quantity !== undefined ? Math.max(1, Number(quantity || 1)) : Math.max(1, Number(currentItem.quantity || 1));
+        const isItemFreeGift = Boolean(
+          currentItem.isFreeGift === true ||
+          currentItem.properties?._is_free_gift === "true" ||
+          currentItem.properties?.is_free_gift === "true"
+        );
+
+        if (isItemFreeGift) {
+          currentItem.quantity = newQty;
+          cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
+        } else {
+          const variantHasStock = variantChanged
+            ? (fInStock !== undefined ? isBoolTrue(fInStock) : false)
+            : (wasItemInStock || isBoolTrue(fInStock) || isBoolTrue(currentItem.variantInStock));
+
+          const otherInStockIdx = cart.items.findIndex((i, idx) =>
+            idx !== itemIndex &&
+            normalizeVid(i.variantId) === effectiveNextVid &&
+            (i.inStock === undefined || isBoolTrue(i.inStock))
+          );
+          const otherMtoIdx = cart.items.findIndex((i, idx) =>
+            idx !== itemIndex &&
+            normalizeVid(i.variantId) === effectiveNextVid &&
+            (i.inStock === false || i.inStock === "false")
           );
 
-          if (isItemFreeGift) {
-            cart.items[itemIndex].quantity = newQty;
-          } else if (isItemInStock && newQty > 1) {
-            // Convert to made-to-order
-            cart.items[itemIndex].inStock = false;
-            cart.items[itemIndex].quantity = newQty;
-          } else if (isItemInStock) {
-            cart.items[itemIndex].quantity = 1;
+          if (!variantChanged && wasItemInStock) {
+            // Keep 1 unit In-Stock on this line; any excess qty > 1 becomes a separate Made to Order item
+            currentItem.inStock = true;
+            currentItem.variantInStock = true;
+            currentItem.quantity = 1;
+            cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
+
+            if (newQty > 1) {
+              const extraMtoQty = newQty - 1;
+              if (otherMtoIdx > -1) {
+                cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty;
+              } else {
+                const mtoClone = stripCartItemHeavyFields({
+                  ...currentItem,
+                  inStock: false,
+                  variantInStock: true,
+                  quantity: extraMtoQty,
+                  addedAt: new Date().toISOString()
+                });
+                cart.items.splice(itemIndex, 0, mtoClone);
+              }
+            }
+          } else if (!variantChanged && !wasItemInStock) {
+            // Editing an existing Made to Order line
+            currentItem.inStock = false;
+            currentItem.quantity = newQty;
+            cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
           } else {
-            cart.items[itemIndex].quantity = newQty;
+            // Variant / size changed
+            if (variantHasStock && otherInStockIdx === -1) {
+              currentItem.inStock = true;
+              currentItem.variantInStock = true;
+              currentItem.quantity = 1;
+              cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
+
+              if (newQty > 1) {
+                const extraMtoQty = newQty - 1;
+                if (otherMtoIdx > -1) {
+                  cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty;
+                } else {
+                  const mtoClone = stripCartItemHeavyFields({
+                    ...currentItem,
+                    inStock: false,
+                    variantInStock: true,
+                    quantity: extraMtoQty,
+                    addedAt: new Date().toISOString()
+                  });
+                  cart.items.splice(itemIndex, 0, mtoClone);
+                }
+              }
+            } else {
+              // Target variant is Made to Order OR its 1 In-Stock unit is already in the cart
+              if (otherMtoIdx > -1) {
+                cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + newQty;
+                cart.items.splice(itemIndex, 1);
+              } else {
+                currentItem.inStock = false;
+                currentItem.variantInStock = Boolean(variantHasStock);
+                currentItem.quantity = newQty;
+                cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
+              }
+            }
           }
         }
-        cart.items[itemIndex] = stripCartItemHeavyFields(cart.items[itemIndex]);
       }
 
       syncInsuranceQuantity(cart);

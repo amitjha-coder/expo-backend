@@ -20,6 +20,8 @@ import homeReviewsRoute from "./routes/home-reviews.js";
 import storesRoute from "./routes/stores.js";
 import pincodesRoute from "./routes/pincodes.js";
 import checkoutRoutes from "./routes/checkout.js";
+import clickpostRoutes from "./routes/clickpost.js";
+import orderEventsRoutes from "./routes/orderEvents.js";
 import uploadsRoute from "./routes/uploads.js";
 import notificationsRoute from "./routes/notifications.js";
 import couponsRoute from "./routes/coupons.js";
@@ -85,6 +87,7 @@ const start = async () => {
     await fastify.register(collectionRoute, { prefix: '/api/collection' });
     await fastify.register(collectionFiltersRoute, { prefix: '/api/collection/filters' });
     await fastify.register(productRoute, { prefix: '/api/product' });
+    await fastify.register(productRoute, { prefix: '/api/products' });
     await fastify.register(reviewsRoute, { prefix: '/api/reviews' });
     await fastify.register(productPricingRoutes, { prefix: '/api/product-pricing' });
     await fastify.register(variantPricingRoutes, { prefix: '/api/variant-pricing' });
@@ -100,6 +103,8 @@ const start = async () => {
     await fastify.register(pincodesRoute, { prefix: '/api/pincodes' });
     await fastify.register(pincodesRoute, { prefix: '/api/pincode' });
     await fastify.register(checkoutRoutes, { prefix: '/api/checkout' });
+    await fastify.register(clickpostRoutes, { prefix: '/api/clickpost' });
+    await fastify.register(orderEventsRoutes, { prefix: '/api/order-events' });
     await fastify.register(uploadsRoute, { prefix: '/uploads' });
     await fastify.register(notificationsRoute, { prefix: '/api/notifications' });
     await fastify.register(couponsRoute, { prefix: '/api/coupons' });
