@@ -1550,7 +1550,7 @@ export default async function checkoutRoutes(fastify) {
       const merchantOrderId = `LCRAPP_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
       const amountInPaise = toSubunits(paymentMethod.prepaidAmount);
       const isSdkMode = body?.mode === "sdk";
-      const redirectUrl = isSdkMode ? null : phonePeReturnUrl(request, body, merchantOrderId);
+      const redirectUrl = phonePeReturnUrl(request, body, merchantOrderId);
 
       console.log(`[PhonePe App Order] ${merchantOrderId} amount=${amountInPaise} paise partialCod=${isPartialCod} mode=${isSdkMode ? "sdk" : "web"}`);
 
@@ -1558,6 +1558,7 @@ export default async function checkoutRoutes(fastify) {
         ? await createPhonePeSdkOrder({
             merchantOrderId,
             amountInPaise,
+            redirectUrl,
             message: isPartialCod ? "Lucira Partial COD Advance" : "Lucira Jewelry Order",
             upiOnly: !isPartialCod,
             phoneNumber: customerPhone,

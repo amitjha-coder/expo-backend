@@ -172,7 +172,7 @@ export async function createPhonePeSdkOrder(params) {
       statusCode: 503,
     });
   }
-  const payload = buildPhonePeOrderPayload({ ...params, redirectUrl: null });
+  const payload = buildPhonePeOrderPayload(params);
 
   const response = await fetch(config.sdkOrderUrl, {
     method: "POST",
