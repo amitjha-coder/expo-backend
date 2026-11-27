@@ -311,7 +311,11 @@ export default async function cartRoutes(fastify) {
 
     // Find both carts
     const userQuery = buildCartQuery(userId, null, context);
-    const sessionQuery = buildCartQuery(null, sessionId, context);
+    // Only a true guest cart (no owner) is merged. A row that already belongs to a user is
+    // not a guest cart: merging it re-added items that were removed on the website (whose
+    // sync writes a different row) and could even pull in another account's cart on a
+    // shared device.
+    const sessionQuery = { ...buildCartQuery(null, sessionId, context), userId: null };
 
     const [userCart, sessionCart] = await Promise.all([
       prisma.cart.findFirst({ where: userQuery, orderBy: { updatedAt: 'desc' } }),
