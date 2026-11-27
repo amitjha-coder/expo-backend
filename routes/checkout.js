@@ -6,6 +6,7 @@ import { validateCouponCode } from "../utils/couponValidator.js";
 import { validateNectorPoints } from "../utils/nectorValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { createPhonePePayment, createPhonePeSdkOrder, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
+import { getShippingDateValue } from "../utils/dispatch.js";
 import fs from 'fs';
 
 // TRIGGER DEPLOYMENT: Push the 20% partial COD math and Custom Line Item Variant ID omission fixes.
@@ -176,6 +177,7 @@ function resolveOrderStatus(item = {}) {
 function buildLineItemProperties(item = {}, orderSource = "") {
   const resolvedSource = item.order_source || item.orderSource || orderSource || "android";
   const orderStatus = resolveOrderStatus(item);
+  const shippingDate = getShippingDateValue({ inStock: orderStatus === "RTS", leadTime: item.leadTime });
   const isFree = item.isFreeGift === true ||
     item.properties?._is_free_gift === 'true' ||
     item.properties?.is_free_gift === 'true' ||
@@ -189,7 +191,7 @@ function buildLineItemProperties(item = {}, orderSource = "") {
     ["EngravingText", item.engravingText || item.engraving || ""],
     ["EngravingFont", item.engravingFont || ""],
     ["GiftText", item.giftText || ""],
-    ["_Shipping Date", item.shippingDate || ""],
+    ["_Shipping Date", shippingDate],
     ["_Gold Price Per Gram", item.goldPricePerGram],
     ["_Gold Weight", item.goldWeight],
     ["_Gold Price", item.goldPrice],
@@ -477,7 +479,31 @@ async function createPartialCodOrder({
   orderSource = "android",
   gatewayName = "Razorpay",
 }) {
-  const lineItems = (cart?.items || []).map((item) => {
+  const rawCartItems = Array.isArray(cart?.items) ? cart.items : [];
+  let dbLeadByVariant = {};
+  if (rawCartItems.length > 0) {
+    try {
+      const vids = rawCartItems.map((i) => normalizeVariantId(i.variantId)).filter(Boolean);
+      const numVids = vids.map((g) => getNumericShopifyId(g)).filter(Boolean);
+      const dbVars = await prisma.variant.findMany({
+        where: { OR: [{ id: { in: vids } }, { id: { in: numVids } }] },
+        include: { product: { select: { productMetafields: true } } },
+      });
+      for (const v of dbVars) {
+        const lt = v?.product?.productMetafields?.lead_time;
+        if (lt != null && String(lt).trim() !== "") dbLeadByVariant[v.id] = lt;
+      }
+    } catch (e) {}
+  }
+
+  const lineItems = rawCartItems.map((rawItem) => {
+    const item = {
+      ...rawItem,
+      leadTime:
+        dbLeadByVariant[normalizeVariantId(rawItem.variantId)] ??
+        dbLeadByVariant[getNumericShopifyId(rawItem.variantId)] ??
+        rawItem.leadTime,
+    };
     const numericVariantId = getNumericShopifyId(item.variantId);
     const isFree = item.isFreeGift === true ||
       item.properties?._is_free_gift === 'true' ||
@@ -724,6 +750,7 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
       price,
       isFreeGift: isFree,
       inStock: item.inStock !== undefined ? item.inStock : dbVariant?.inStock,
+      leadTime: dbProduct?.productMetafields?.lead_time ?? item.leadTime ?? null,
       originalPrice: originalValue > 0 ? originalValue : (dbVariant?.price || 1601),
       productId: normalizedProductGid || item.productId,
       shopifyId: normalizedProductGid || item.shopifyId,
@@ -785,6 +812,7 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
     const unitPrice = isFree ? (originalValue > 0 ? originalValue : 1601) : ((price === 0 && originalValue > 0) ? originalValue : price);
 
     const orderStatus = resolveOrderStatus(item);
+    const shippingDate = getShippingDateValue({ inStock: orderStatus === "RTS", leadTime: item.leadTime });
     const normalizedVid = normalizeVariantId(item.variantId);
     const isGoldCoin =
       String(item.variantId || "").includes("47753346973914") ||
@@ -804,7 +832,7 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
       { key: "_Diamond Total Carat", value: String(item.diamondCarat || "") },
       { key: "_GST", value: String(item.gst || "") },
       { key: "_Final Price", value: String(isFree ? 0 : (item.finalPrice || item.price || "")) },
-      { key: "_Shipping Date", value: String(item.shippingDate || "") },
+      { key: "_Shipping Date", value: shippingDate },
       { key: "Variant Title", value: String(item.variantTitle || (isFree ? "Free Gift" : "")) },
       { key: "Color", value: String(item.color || "") },
       { key: "Karat", value: String(item.karat || "") },

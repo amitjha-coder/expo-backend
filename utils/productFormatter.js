@@ -129,8 +129,15 @@ export function formatProductForFrontend(node, is9KTCollection = false) {
     tags: Array.isArray(node.tags) ? node.tags : (typeof node.tags === 'string' ? node.tags.split(',').map(t => t.trim()).filter(Boolean) : []),
     diamondDiscount: node.diamondDiscount,
     makingDiscount: node.makingDiscount,
-    productMetafields: { bestsellers: node.productMetafields?.bestsellers },
-    metafields: { in_store_available: node.metafields?.in_store_available || node.productMetafields?.in_store_available },
+    leadTime: node.productMetafields?.lead_time || null,
+    productMetafields: {
+      bestsellers: node.productMetafields?.bestsellers,
+      lead_time: node.productMetafields?.lead_time || null,
+    },
+    metafields: {
+      in_store_available: node.metafields?.in_store_available || node.productMetafields?.in_store_available,
+      lead_time: node.productMetafields?.lead_time || null,
+    },
     reviewStats: node.reviewStats || { count: 0, average: 0 },
     metalWeight: selectedVariant?.metafields?.metal_weight || productVariants[0]?.metafields?.metal_weight || "1.687",
     karat: (() => {

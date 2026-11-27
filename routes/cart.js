@@ -3,6 +3,20 @@ import { normalizeUserId } from "../utils/cartIdentity.js";
 import { shopifyAdminFetch, shopifyStorefrontFetch } from "../utils/shopify.js";
 import { validateCouponCode } from "../utils/couponValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
+import { getShippingDateValue, parseLeadTimeDays } from "../utils/dispatch.js";
+
+function withCartDispatch(item = {}, inStock) {
+  const resolvedInStock = Boolean(inStock);
+  const rawLead = item.leadTime ?? item.metafields?.lead_time ?? item.productMetafields?.lead_time;
+  const leadTime = parseLeadTimeDays(rawLead);
+  return {
+    ...item,
+    inStock: resolvedInStock,
+    orderStatus: resolvedInStock ? "RTS" : "MTO",
+    leadTime,
+    shippingDate: getShippingDateValue({ inStock: resolvedInStock, leadTime }),
+  };
+}
 
 // Helper to format the cart as a Shopify GraphQL-like object 
 // because the Expo app's Redux slices expect this exact structure!
@@ -45,6 +59,12 @@ function formatCartForFrontend(cart) {
         id: `${item.variantId}_${isItemInStock ? 'instock' : 'mto'}`,
         quantity: item.quantity || 1,
         inStock: isItemInStock,
+        orderStatus: isItemInStock ? 'RTS' : 'MTO',
+        leadTime: parseLeadTimeDays(item.leadTime ?? item.metafields?.lead_time ?? item.productMetafields?.lead_time),
+        shippingDate: item.shippingDate || getShippingDateValue({
+          inStock: isItemInStock,
+          leadTime: item.leadTime ?? item.metafields?.lead_time ?? item.productMetafields?.lead_time,
+        }),
         diamondTotalPcs: item.diamondTotalPcs || 0,
         diamondCharges: item.diamondCharges || 0,
         makingCharges: item.makingCharges || 0,
@@ -74,6 +94,10 @@ function formatCartForFrontend(cart) {
             title: item.title || "Product",
             handle: item.handle || "product",
             inStock: isItemInStock,
+            leadTime: parseLeadTimeDays(item.leadTime ?? item.metafields?.lead_time ?? item.productMetafields?.lead_time),
+            metafields: {
+              lead_time: item.leadTime ?? item.metafields?.lead_time ?? item.productMetafields?.lead_time ?? null,
+            },
             availableSizes: item.availableSizes || [],
             productType: item.productType || item.type || ""
           },
@@ -398,6 +422,14 @@ export default async function cartRoutes(fastify) {
                 item.variantInStock = trueInStock;
                 cartChanged = true;
               }
+
+              const liveLeadTime = liveProduct.productMetafields?.lead_time;
+              if (liveLeadTime != null && String(liveLeadTime).trim() !== "" && parseLeadTimeDays(item.leadTime) !== parseLeadTimeDays(liveLeadTime)) {
+                item.leadTime = parseLeadTimeDays(liveLeadTime);
+                const itemIsInStock = item.inStock !== false && item.inStock !== "false";
+                item.shippingDate = getShippingDateValue({ inStock: itemIsInStock, leadTime: item.leadTime });
+                cartChanged = true;
+              }
             }
             return item;
         });
@@ -485,6 +517,14 @@ export default async function cartRoutes(fastify) {
                 item.variantInStock = trueInStock;
                 cartChanged = true;
               }
+
+              const liveLeadTime = liveProduct.productMetafields?.lead_time;
+              if (liveLeadTime != null && String(liveLeadTime).trim() !== "" && parseLeadTimeDays(item.leadTime) !== parseLeadTimeDays(liveLeadTime)) {
+                item.leadTime = parseLeadTimeDays(liveLeadTime);
+                const itemIsInStock = item.inStock !== false && item.inStock !== "false";
+                item.shippingDate = getShippingDateValue({ inStock: itemIsInStock, leadTime: item.leadTime });
+                cartChanged = true;
+              }
             }
             return item;
         });
@@ -550,6 +590,21 @@ export default async function cartRoutes(fastify) {
     const productInStock = product.inStock !== undefined ? isBoolTrue(product.inStock) : true;
     const incomingQty = Math.max(1, Number(product.quantity || 1));
 
+    // Hydrate lead_time metafield from DB when caller omitted it (e.g. wishlist/quick-add without metafield)
+    const rawIncomingLead = product.leadTime ?? product.metafields?.lead_time ?? product.productMetafields?.lead_time;
+    if (rawIncomingLead === undefined || rawIncomingLead === null || String(rawIncomingLead).trim() === "") {
+      try {
+        const dbVariant = await prisma.variant.findFirst({
+          where: { id: { in: [String(product.variantId || ""), targetVid].filter(Boolean) } },
+          include: { product: { select: { productMetafields: true } } },
+        });
+        const dbLead = dbVariant?.product?.productMetafields?.lead_time;
+        if (dbLead !== undefined && dbLead !== null && String(dbLead).trim() !== "") {
+          product.leadTime = dbLead;
+        }
+      } catch (e) {}
+    }
+
     const isFreeGift = Boolean(
       product.isFreeGift === true ||
       product.properties?._is_free_gift === "true" ||
@@ -571,52 +626,55 @@ export default async function cartRoutes(fastify) {
         cart.items[existingFreeIdx].orderSource = resolvedOrderSource;
         cart.items[existingFreeIdx].quantity = incomingQty;
       } else {
-        cart.items.unshift(stripCartItemHeavyFields({
+        cart.items.unshift(stripCartItemHeavyFields(withCartDispatch({
           ...product,
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
           quantity: incomingQty,
           variantInStock: Boolean(productInStock),
           addedAt: new Date().toISOString()
-        }));
+        }, productInStock)));
       }
     } else if (productInStock) {
       if (inStockIndex > -1) {
         // 1 qty is already in stock in the cart — any additional qty creates/increments a separate Made to Order item
-        cart.items[inStockIndex].quantity = 1;
-        cart.items[inStockIndex].inStock = true;
-        cart.items[inStockIndex].order_source = resolvedOrderSource;
-        cart.items[inStockIndex].orderSource = resolvedOrderSource;
+        cart.items[inStockIndex] = withCartDispatch({
+          ...cart.items[inStockIndex],
+          quantity: 1,
+          order_source: resolvedOrderSource,
+          orderSource: resolvedOrderSource,
+        }, true);
 
         if (!product.fromCart) {
           if (mtoIndex > -1) {
-            cart.items[mtoIndex].quantity = Number(cart.items[mtoIndex].quantity || 1) + incomingQty;
-            cart.items[mtoIndex].order_source = resolvedOrderSource;
-            cart.items[mtoIndex].orderSource = resolvedOrderSource;
+            cart.items[mtoIndex] = withCartDispatch({
+              ...cart.items[mtoIndex],
+              quantity: Number(cart.items[mtoIndex].quantity || 1) + incomingQty,
+              order_source: resolvedOrderSource,
+              orderSource: resolvedOrderSource,
+            }, false);
           } else {
-            const mtoItem = stripCartItemHeavyFields({
+            const mtoItem = stripCartItemHeavyFields(withCartDispatch({
               ...product,
-              inStock: false,
               variantInStock: true,
               order_source: resolvedOrderSource,
               orderSource: resolvedOrderSource,
               quantity: incomingQty,
               addedAt: new Date().toISOString()
-            });
+            }, false));
             cart.items.splice(inStockIndex, 0, mtoItem);
           }
         }
       } else {
         // First 1 unit goes to In-Stock
-        const inStockItem = stripCartItemHeavyFields({
+        const inStockItem = stripCartItemHeavyFields(withCartDispatch({
           ...product,
-          inStock: true,
           variantInStock: true,
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
           quantity: 1,
           addedAt: new Date().toISOString()
-        });
+        }, true));
         cart.items.unshift(inStockItem);
 
         // Any quantity beyond 1 splits into a separate Made to Order item
@@ -626,17 +684,19 @@ export default async function cartRoutes(fastify) {
             normalizeVid(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
           );
           if (currentMtoIdx > -1) {
-            cart.items[currentMtoIdx].quantity = Number(cart.items[currentMtoIdx].quantity || 1) + extraMtoQty;
+            cart.items[currentMtoIdx] = withCartDispatch({
+              ...cart.items[currentMtoIdx],
+              quantity: Number(cart.items[currentMtoIdx].quantity || 1) + extraMtoQty,
+            }, false);
           } else {
-            const mtoItem = stripCartItemHeavyFields({
+            const mtoItem = stripCartItemHeavyFields(withCartDispatch({
               ...product,
-              inStock: false,
               variantInStock: true,
               order_source: resolvedOrderSource,
               orderSource: resolvedOrderSource,
               quantity: extraMtoQty,
               addedAt: new Date().toISOString()
-            });
+            }, false));
             cart.items.unshift(mtoItem);
           }
         }
@@ -644,21 +704,23 @@ export default async function cartRoutes(fastify) {
     } else {
       // Variant itself is Made to Order
       if (mtoIndex > -1) {
-        cart.items[mtoIndex].order_source = resolvedOrderSource;
-        cart.items[mtoIndex].orderSource = resolvedOrderSource;
-        if (!product.fromCart) {
-          cart.items[mtoIndex].quantity = Number(cart.items[mtoIndex].quantity || 1) + incomingQty;
-        }
+        cart.items[mtoIndex] = withCartDispatch({
+          ...cart.items[mtoIndex],
+          order_source: resolvedOrderSource,
+          orderSource: resolvedOrderSource,
+          quantity: !product.fromCart
+            ? Number(cart.items[mtoIndex].quantity || 1) + incomingQty
+            : cart.items[mtoIndex].quantity,
+        }, false);
       } else {
-        cart.items.unshift(stripCartItemHeavyFields({
+        cart.items.unshift(stripCartItemHeavyFields(withCartDispatch({
           ...product,
-          inStock: false,
           variantInStock: false,
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
           quantity: incomingQty,
           addedAt: new Date().toISOString()
-        }));
+        }, false)));
       }
     }
 
@@ -732,7 +794,7 @@ export default async function cartRoutes(fastify) {
 
   // POST /api/cart/update
   fastify.post('/update', async (request, reply) => {
-    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, color, image, price, finalPrice, compareAtPrice, comparePrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, context = 'storefront', source } = request.body;
+    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, color, image, price, finalPrice, compareAtPrice, comparePrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, shippingDate, orderStatus, context = 'storefront', source } = request.body;
 
     const lookupQuery = buildCartQuery(userId, sessionId, context);
     const cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
@@ -802,6 +864,8 @@ export default async function cartRoutes(fastify) {
           if (fDCarat !== undefined) currentItem.diamondCarat = fDCarat;
           if (leadTime !== undefined) currentItem.leadTime = leadTime;
           if (estDelivery !== undefined) currentItem.estDelivery = estDelivery;
+          if (shippingDate !== undefined) currentItem.shippingDate = shippingDate;
+          if (orderStatus !== undefined) currentItem.orderStatus = orderStatus;
         }
 
         const newQty = quantity !== undefined ? Math.max(1, Number(quantity || 1)) : Math.max(1, Number(currentItem.quantity || 1));
@@ -832,63 +896,78 @@ export default async function cartRoutes(fastify) {
 
           if (!variantChanged && wasItemInStock) {
             // Keep 1 unit In-Stock on this line; any excess qty > 1 becomes a separate Made to Order item
-            currentItem.inStock = true;
-            currentItem.variantInStock = true;
-            currentItem.quantity = 1;
+            currentItem = withCartDispatch({
+              ...currentItem,
+              variantInStock: true,
+              quantity: 1,
+            }, true);
             cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
 
             if (newQty > 1) {
               const extraMtoQty = newQty - 1;
               if (otherMtoIdx > -1) {
-                cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty;
+                cart.items[otherMtoIdx] = withCartDispatch({
+                  ...cart.items[otherMtoIdx],
+                  quantity: Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty,
+                }, false);
               } else {
-                const mtoClone = stripCartItemHeavyFields({
+                const mtoClone = stripCartItemHeavyFields(withCartDispatch({
                   ...currentItem,
-                  inStock: false,
                   variantInStock: true,
                   quantity: extraMtoQty,
                   addedAt: new Date().toISOString()
-                });
+                }, false));
                 cart.items.splice(itemIndex, 0, mtoClone);
               }
             }
           } else if (!variantChanged && !wasItemInStock) {
             // Editing an existing Made to Order line
-            currentItem.inStock = false;
-            currentItem.quantity = newQty;
+            currentItem = withCartDispatch({
+              ...currentItem,
+              quantity: newQty,
+            }, false);
             cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
           } else {
             // Variant / size changed
             if (variantHasStock && otherInStockIdx === -1) {
-              currentItem.inStock = true;
-              currentItem.variantInStock = true;
-              currentItem.quantity = 1;
+              currentItem = withCartDispatch({
+                ...currentItem,
+                variantInStock: true,
+                quantity: 1,
+              }, true);
               cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
 
               if (newQty > 1) {
                 const extraMtoQty = newQty - 1;
                 if (otherMtoIdx > -1) {
-                  cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty;
+                  cart.items[otherMtoIdx] = withCartDispatch({
+                    ...cart.items[otherMtoIdx],
+                    quantity: Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty,
+                  }, false);
                 } else {
-                  const mtoClone = stripCartItemHeavyFields({
+                  const mtoClone = stripCartItemHeavyFields(withCartDispatch({
                     ...currentItem,
-                    inStock: false,
                     variantInStock: true,
                     quantity: extraMtoQty,
                     addedAt: new Date().toISOString()
-                  });
+                  }, false));
                   cart.items.splice(itemIndex, 0, mtoClone);
                 }
               }
             } else {
               // Target variant is Made to Order OR its 1 In-Stock unit is already in the cart
               if (otherMtoIdx > -1) {
-                cart.items[otherMtoIdx].quantity = Number(cart.items[otherMtoIdx].quantity || 1) + newQty;
+                cart.items[otherMtoIdx] = withCartDispatch({
+                  ...cart.items[otherMtoIdx],
+                  quantity: Number(cart.items[otherMtoIdx].quantity || 1) + newQty,
+                }, false);
                 cart.items.splice(itemIndex, 1);
               } else {
-                currentItem.inStock = false;
-                currentItem.variantInStock = Boolean(variantHasStock);
-                currentItem.quantity = newQty;
+                currentItem = withCartDispatch({
+                  ...currentItem,
+                  variantInStock: Boolean(variantHasStock),
+                  quantity: newQty,
+                }, false);
                 cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
               }
             }
@@ -970,8 +1049,13 @@ export default async function cartRoutes(fastify) {
         giftText: incomingItem.giftText || existing?.giftText || "",
         availableSizes: incomingItem.availableSizes || existing?.availableSizes || [],
         inStock: incomingItem.inStock !== undefined ? incomingItem.inStock : existing?.inStock,
-        leadTime: incomingItem.leadTime || existing?.leadTime || 12,
+        leadTime: parseLeadTimeDays(incomingItem.leadTime ?? existing?.leadTime),
         estDelivery: incomingItem.estDelivery || existing?.estDelivery || "",
+        orderStatus: (incomingItem.inStock !== undefined ? incomingItem.inStock : existing?.inStock) === false ? "MTO" : "RTS",
+        shippingDate: incomingItem.shippingDate || getShippingDateValue({
+          inStock: (incomingItem.inStock !== undefined ? incomingItem.inStock : existing?.inStock) !== false,
+          leadTime: parseLeadTimeDays(incomingItem.leadTime ?? existing?.leadTime),
+        }),
       });
     });
 
