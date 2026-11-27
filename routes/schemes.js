@@ -461,21 +461,35 @@ export default async function schemesRoute(fastify) {
         enrollment_payload
       } = body;
 
-      if (!razorpay_payment_id || !razorpay_signature) {
+      if (!razorpay_payment_id || !razorpay_subscription_id || !razorpay_signature) {
         return reply.code(400).send({ error: 'Payment details are incomplete' });
       }
 
       const keyId = process.env.RAZORPAY_KEY_ID || '';
       const secret = process.env.RAZORPAY_KEY_SECRET || '';
 
-      const body_str = razorpay_subscription_id
-        ? `${razorpay_payment_id}|${razorpay_subscription_id}`
-        : razorpay_payment_id;
-
+      const body_str = `${razorpay_payment_id}|${razorpay_subscription_id}`;
       const expectedSignature = crypto.createHmac('sha256', secret).update(body_str).digest('hex');
 
       if (expectedSignature !== razorpay_signature) {
         return reply.code(400).send({ error: 'Invalid payment signature' });
+      }
+
+      // Replay protection: if this subscription or payment ID was already verified, return idempotently
+      const existingPaid = await prisma.schemePaymentRecord.findFirst({
+        where: {
+          OR: [
+            { razorpayPaymentId: String(razorpay_payment_id), status: 'verified' },
+            { subscriptionId: String(razorpay_subscription_id), status: 'verified' },
+          ],
+        },
+      });
+      if (existingPaid) {
+        return reply.send({
+          success: true,
+          message: 'Payment already verified',
+          enrollment: existingPaid.enrollmentResult,
+        });
       }
 
       const paymentResponse = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
@@ -483,11 +497,13 @@ export default async function schemesRoute(fastify) {
       });
       const { data: paymentData } = await parseRazorpayResponse(paymentResponse);
 
-      if (!paymentResponse.ok || paymentData.status !== 'captured') {
+      if (!paymentResponse.ok || (paymentData.status !== 'captured' && paymentData.status !== 'authorized')) {
         return reply.code(400).send({ error: 'Payment not captured on Razorpay', status: paymentData.status });
       }
 
-      const record = await prisma.schemePaymentRecord.findFirst({ where: { subscriptionId: razorpay_subscription_id } });
+      const record = await prisma.schemePaymentRecord.findFirst({
+        where: { subscriptionId: String(razorpay_subscription_id) },
+      });
 
       const paidAmount = paymentData.amount / 100;
 

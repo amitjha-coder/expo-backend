@@ -226,7 +226,11 @@ export default async function customerRoutes(fastify) {
         try {
           const session = await prisma.session.findUnique({ where: { sessionToken } });
           if (session && session.customerId) {
-            request.customerId = `gid://shopify/Customer/${session.customerId}`;
+            if (session.expiresAt && new Date(session.expiresAt) < new Date()) {
+              await prisma.session.delete({ where: { sessionToken } }).catch(() => {});
+            } else {
+              request.customerId = `gid://shopify/Customer/${session.customerId}`;
+            }
           } else {
             // For backward compatibility (if user hasn't logged out yet)
             request.customerAccessToken = sessionToken;
@@ -974,15 +978,38 @@ export default async function customerRoutes(fastify) {
   });
 
   // ── Occasions API ── //
+  function formatOccasionRow(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      id: row.id,
+      occasion_id: row.id,
+      customerId: row.customerId,
+      relationshipName: row.relationshipName || "",
+      relationship_name: row.relationshipName || "",
+      occasionName: row.occasionName || "",
+      occasion_name: row.occasionName || "",
+      occasionTitle: row.occasionTitle || "",
+      occasion_title: row.occasionTitle || "",
+      eventDate: row.eventDate || "",
+      event_date: row.eventDate || "",
+    };
+  }
+
   fastify.get("/occasions", async (request, reply) => {
     try {
-      const customerId = request.query.customerId;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
+      const rawId = request.query?.customerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
+      const gid = `gid://shopify/Customer/${simpleId}`;
+
       const occasions = await prisma.customerOccasion.findMany({
-        where: { customerId: String(customerId) },
-        orderBy: { createdAt: 'desc' }
+        where: {
+          OR: [{ customerId: String(simpleId) }, { customerId: gid }],
+        },
+        orderBy: { createdAt: "desc" },
       });
-      return reply.send({ success: true, data: occasions });
+      return reply.send({ success: true, data: occasions.map(formatOccasionRow) });
     } catch (error) {
       fastify.log.error("GET /occasions Error:", error);
       return reply.code(500).send({ error: "Failed to fetch occasions" });
@@ -991,19 +1018,21 @@ export default async function customerRoutes(fastify) {
 
   fastify.post("/occasions", async (request, reply) => {
     try {
-      const { customerId, relationship_name, occasion_name, occasion_title, event_date } = request.body;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
+      const { customerId: bodyCustomerId, relationship_name, occasion_name, occasion_title, event_date } = request.body || {};
+      const rawId = bodyCustomerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
       
       const newOccasion = await prisma.customerOccasion.create({
         data: {
-          customerId: String(customerId),
-          relationshipName: relationship_name,
-          occasionName: occasion_name,
-          occasionTitle: occasion_title,
-          eventDate: event_date,
-        }
+          customerId: String(simpleId),
+          relationshipName: String(relationship_name || "").trim(),
+          occasionName: String(occasion_name || "").trim(),
+          occasionTitle: String(occasion_title || "").trim(),
+          eventDate: String(event_date || "").trim(),
+        },
       });
-      return reply.send({ success: true, data: newOccasion });
+      return reply.send({ success: true, data: formatOccasionRow(newOccasion) });
     } catch (error) {
       fastify.log.error("POST /occasions Error:", error);
       return reply.code(500).send({ error: "Failed to create occasion" });
@@ -1013,11 +1042,14 @@ export default async function customerRoutes(fastify) {
   fastify.delete("/occasions/:id", async (request, reply) => {
     try {
       const { id } = request.params;
-      const { customerId } = request.query;
+      const rawId = request.query?.customerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
       
       const occasion = await prisma.customerOccasion.findUnique({ where: { id } });
       if (!occasion) return reply.code(404).send({ error: "Occasion not found" });
-      if (occasion.customerId !== String(customerId)) return reply.code(403).send({ error: "Unauthorized" });
+      if (extractNumericCustomerId(occasion.customerId) !== String(simpleId)) {
+        return reply.code(403).send({ error: "Unauthorized" });
+      }
 
       await prisma.customerOccasion.delete({ where: { id } });
       return reply.send({ success: true, message: "Deleted successfully" });
@@ -1027,18 +1059,302 @@ export default async function customerRoutes(fastify) {
     }
   });
 
-  // ── Progress API ── //
+  // ── Progress API (Synced with Shopify lucira_profile metafields + local DB) ── //
+  function extractNumericCustomerId(rawId = "") {
+    const str = String(rawId || "").trim();
+    if (!str) return "";
+    const cleaned = str.replace("gid://shopify/Customer/", "").split("?")[0];
+    const match = cleaned.match(/\d+/);
+    return match ? match[0] : cleaned;
+  }
+
+  function normalizeProfileDateServer(raw) {
+    const str = String(raw || "").trim();
+    if (!str) return "";
+    const datePart = str.split("T")[0].trim();
+    const parts = datePart.split(/[-/]/).map((p) => p.trim());
+    if (parts.length === 3) {
+      if (parts[0].length === 4 && /^\d{4}$/.test(parts[0])) {
+        return `${parts[0]}-${parts[1].padStart(2, "0")}-${parts[2].padStart(2, "0")}`;
+      }
+      if (parts[2].length === 4 && /^\d{4}$/.test(parts[2])) {
+        return `${parts[2]}-${parts[1].padStart(2, "0")}-${parts[0].padStart(2, "0")}`;
+      }
+    }
+    const parsed = new Date(str);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() > 1900) {
+      const y = parsed.getFullYear();
+      const m = String(parsed.getMonth() + 1).padStart(2, "0");
+      const d = String(parsed.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+    return "";
+  }
+
+  function normalizeGenderServer(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (v === "male" || v === "m") return "Male";
+    if (v === "female" || v === "f") return "Female";
+    if (v === "other" || v === "others") return "Other";
+    return "";
+  }
+
+  function normalizeMaritalStatusServer(raw, isMarriedBool) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (v === "married") return "Married";
+    if (v === "unmarried" || v === "single") return "Unmarried";
+    if (typeof isMarriedBool === "boolean") {
+      return isMarriedBool ? "Married" : "Unmarried";
+    }
+    return "";
+  }
+
+  function normalizeProfessionServer(raw) {
+    const v = String(raw || "").trim();
+    if (!v) return "";
+    const match = ["Homemaker", "Student", "Salaried", "Business", "Other"].find(
+      (p) => p.toLowerCase() === v.toLowerCase()
+    );
+    return match || v;
+  }
+
+  function parseCustomerNoteFields(noteStr = "") {
+    const out = {};
+    if (!noteStr || typeof noteStr !== "string") return out;
+    for (const part of noteStr.split(";")) {
+      const idx = part.indexOf(":");
+      if (idx > 0) {
+        const key = part.slice(0, idx).trim().toLowerCase();
+        const val = part.slice(idx + 1).trim();
+        if (val) out[key] = val;
+      }
+    }
+    return out;
+  }
+
+  function normalizeProfileFormServer(raw = {}, extra = {}) {
+    const src = raw?.step_1 && typeof raw.step_1 === "object" ? raw.step_1 : raw || {};
+    const gender = normalizeGenderServer(src.gender ?? extra.gender);
+    const marital_status = normalizeMaritalStatusServer(
+      src.marital_status ?? extra.marital_status,
+      typeof src.is_married === "boolean" ? src.is_married : extra.is_married
+    );
+    const date_of_birth = normalizeProfileDateServer(
+      src.date_of_birth || src.dob || src.birthday || extra.date_of_birth
+    );
+    const rawAnniversary = normalizeProfileDateServer(
+      src.anniversary_date || src.doa || src.anniversary || extra.anniversary_date
+    );
+    const anniversary_date = marital_status === "Unmarried" ? "" : rawAnniversary;
+    const pincode = String(src.pincode || extra.pincode || "").trim();
+    const profession = normalizeProfessionServer(src.profession || extra.profession);
+    const first_name = String(src.first_name || extra.first_name || "").trim();
+    const last_name = String(src.last_name || extra.last_name || "").trim();
+    const email = String(src.email || extra.email || "").trim();
+    const mobile_number = String(src.mobile_number || src.phone || extra.mobile_number || "").trim();
+
+    return {
+      ...(first_name ? { first_name } : {}),
+      ...(last_name ? { last_name } : {}),
+      ...(email ? { email } : {}),
+      ...(mobile_number ? { mobile_number } : {}),
+      gender,
+      date_of_birth,
+      marital_status,
+      anniversary_date,
+      pincode,
+      profession,
+    };
+  }
+
+  async function fetchShopifyCustomerProgress(simpleId) {
+    if (!simpleId) return null;
+    const gid = `gid://shopify/Customer/${simpleId}`;
+    try {
+      const data = await shopifyAdminFetch(
+        `
+          query getCustomerProfileProgress($id: ID!) {
+            customer(id: $id) {
+              id
+              firstName
+              lastName
+              email
+              phone
+              note
+              defaultAddress { zip }
+              gender: metafield(namespace: "lucira_profile", key: "gender") { value }
+              dob: metafield(namespace: "lucira_profile", key: "date_of_birth") { value }
+              marital: metafield(namespace: "lucira_profile", key: "marital_status") { value }
+              anniversary: metafield(namespace: "lucira_profile", key: "anniversary_date") { value }
+              pincode: metafield(namespace: "lucira_profile", key: "pincode") { value }
+              profession: metafield(namespace: "lucira_profile", key: "profession") { value }
+              complete: metafield(namespace: "lucira_profile", key: "profile_complete") { value }
+              step1About: metafield(namespace: "lucira_profile", key: "profile_step1_about") { value }
+              allData: metafield(namespace: "lucira_profile", key: "profile_all_data") { value }
+              rewardedSteps: metafield(namespace: "lucira_profile", key: "profile_rewarded_steps") { value }
+              customBirthday: metafield(namespace: "custom", key: "birthday") { value }
+              customAnniversary: metafield(namespace: "custom", key: "anniversary") { value }
+            }
+          }
+        `,
+        { id: gid }
+      );
+
+      const c = data?.customer;
+      if (!c) return null;
+
+      let step1Json = {};
+      if (c.step1About?.value) {
+        try {
+          step1Json = JSON.parse(c.step1About.value) || {};
+        } catch {}
+      }
+      if (!Object.keys(step1Json).length && c.allData?.value) {
+        try {
+          const parsedAll = JSON.parse(c.allData.value) || {};
+          step1Json = parsedAll.step_1 && typeof parsedAll.step_1 === "object" ? parsedAll.step_1 : parsedAll;
+        } catch {}
+      }
+
+      let rewardedSteps = [];
+      if (c.rewardedSteps?.value) {
+        try {
+          const parsedSteps = JSON.parse(c.rewardedSteps.value);
+          if (Array.isArray(parsedSteps)) rewardedSteps = parsedSteps;
+        } catch {}
+      }
+
+      const noteFields = parseCustomerNoteFields(c.note);
+
+      const formData = normalizeProfileFormServer(
+        {
+          gender: c.gender?.value || step1Json.gender || noteFields.gender,
+          date_of_birth: c.dob?.value || step1Json.date_of_birth || c.customBirthday?.value || noteFields.dob,
+          marital_status: c.marital?.value || step1Json.marital_status || noteFields.marital_status,
+          is_married: step1Json.is_married,
+          anniversary_date:
+            c.anniversary?.value || step1Json.anniversary_date || c.customAnniversary?.value || noteFields.anniversary_date,
+          pincode: c.pincode?.value || step1Json.pincode || noteFields.pincode || c.defaultAddress?.zip,
+          profession: c.profession?.value || step1Json.profession || noteFields.profession,
+          first_name: step1Json.first_name || c.firstName,
+          last_name: step1Json.last_name || c.lastName,
+          email: step1Json.email || c.email,
+          mobile_number: step1Json.mobile_number || c.phone,
+        },
+        {}
+      );
+
+      const explicitComplete = String(c.complete?.value || "").toLowerCase() === "true";
+      const step1Rewarded = rewardedSteps.includes(1) || rewardedSteps.includes("1");
+      const hasRequiredFields = Boolean(
+        formData.gender &&
+          formData.date_of_birth &&
+          formData.pincode &&
+          formData.marital_status &&
+          (formData.marital_status !== "Married" || formData.anniversary_date)
+      );
+
+      return {
+        profileComplete: explicitComplete || step1Rewarded || hasRequiredFields,
+        rewardGranted: explicitComplete || step1Rewarded,
+        formData,
+      };
+    } catch (err) {
+      fastify.log.warn("Shopify progress fetch failed:", err?.message || err);
+      return null;
+    }
+  }
+
   fastify.get("/progress", async (request, reply) => {
     try {
-      const customerId = request.query.customerId;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
-      let progress = await prisma.customerProgress.findUnique({
-        where: { customerId: String(customerId) }
+      const rawCustomerId =
+        request.query?.customerId ||
+        request.customerId ||
+        (request.customerAccessToken ? await getCustomerId(request.customerAccessToken).catch(() => null) : null);
+
+      const simpleId = extractNumericCustomerId(rawCustomerId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
+
+      const gid = `gid://shopify/Customer/${simpleId}`;
+
+      const [dbProgress, shopifyProgress] = await Promise.all([
+        (async () => {
+          try {
+            return (
+              (await prisma.customerProgress.findUnique({ where: { customerId: String(simpleId) } })) ||
+              (await prisma.customerProgress.findUnique({ where: { customerId: gid } }))
+            );
+          } catch (dbErr) {
+            fastify.log.warn("DB customerProgress read warning:", dbErr?.message || dbErr);
+            return null;
+          }
+        })(),
+        fetchShopifyCustomerProgress(simpleId),
+      ]);
+
+      const dbForm = normalizeProfileFormServer(dbProgress?.formData || {});
+      const shopifyForm = shopifyProgress?.formData || {};
+
+      // Merge: prefer Shopify metafield values when present, falling back to local DB values
+      const mergedFormData = normalizeProfileFormServer({
+        first_name: shopifyForm.first_name || dbForm.first_name || "",
+        last_name: shopifyForm.last_name || dbForm.last_name || "",
+        email: shopifyForm.email || dbForm.email || "",
+        mobile_number: shopifyForm.mobile_number || dbForm.mobile_number || "",
+        gender: shopifyForm.gender || dbForm.gender || "",
+        date_of_birth: shopifyForm.date_of_birth || dbForm.date_of_birth || "",
+        marital_status: shopifyForm.marital_status || dbForm.marital_status || "",
+        anniversary_date: shopifyForm.anniversary_date || dbForm.anniversary_date || "",
+        pincode: shopifyForm.pincode || dbForm.pincode || "",
+        profession: shopifyForm.profession || dbForm.profession || "",
       });
-      if (!progress) {
-        progress = { profileComplete: false, rewardGranted: false, formData: {} };
+
+      const hasRequiredFields = Boolean(
+        mergedFormData.gender &&
+          mergedFormData.date_of_birth &&
+          mergedFormData.pincode &&
+          mergedFormData.marital_status &&
+          (mergedFormData.marital_status !== "Married" || mergedFormData.anniversary_date)
+      );
+
+      const profileComplete = Boolean(
+        shopifyProgress?.profileComplete || dbProgress?.profileComplete || hasRequiredFields
+      );
+      const rewardGranted = Boolean(shopifyProgress?.rewardGranted || dbProgress?.rewardGranted);
+
+      // Best-effort backfill local DB when Shopify has profile data not yet in Postgres
+      if (shopifyProgress && (profileComplete || Object.values(mergedFormData).some(Boolean))) {
+        try {
+          await prisma.customerProgress.upsert({
+            where: { customerId: String(simpleId) },
+            update: {
+              profileComplete,
+              rewardGranted,
+              formData: mergedFormData,
+            },
+            create: {
+              customerId: String(simpleId),
+              profileComplete,
+              rewardGranted,
+              formData: mergedFormData,
+            },
+          });
+        } catch {}
       }
-      return reply.send({ success: true, data: progress });
+
+      const progressPayload = {
+        customerId: String(simpleId),
+        profileComplete,
+        rewardGranted,
+        formData: mergedFormData,
+      };
+
+      return reply.send({
+        success: true,
+        profile_complete: profileComplete,
+        form_data: { step_1: mergedFormData },
+        data: progressPayload,
+      });
     } catch (error) {
       fastify.log.error("GET /progress Error:", error);
       return reply.code(500).send({ error: "Failed to fetch progress" });
@@ -1047,66 +1363,206 @@ export default async function customerRoutes(fastify) {
 
   fastify.post("/progress", async (request, reply) => {
     try {
-      const { customerId, formData, profileComplete } = request.body;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
+      const { customerId: bodyCustomerId, formData: rawFormData, profileComplete = true } = request.body || {};
+      const rawCustomerId =
+        bodyCustomerId ||
+        request.customerId ||
+        (request.customerAccessToken ? await getCustomerId(request.customerAccessToken).catch(() => null) : null);
 
-      let progress = await prisma.customerProgress.findUnique({
-        where: { customerId: String(customerId) }
+      const simpleId = extractNumericCustomerId(rawCustomerId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
+
+      const gid = `gid://shopify/Customer/${simpleId}`;
+
+      // Check existing state from DB and Shopify so we merge fields and don't double-grant rewards
+      const [existingDb, existingShopify] = await Promise.all([
+        (async () => {
+          try {
+            return (
+              (await prisma.customerProgress.findUnique({ where: { customerId: String(simpleId) } })) ||
+              (await prisma.customerProgress.findUnique({ where: { customerId: gid } }))
+            );
+          } catch {
+            return null;
+          }
+        })(),
+        fetchShopifyCustomerProgress(simpleId),
+      ]);
+
+      const priorForm = {
+        ...(existingShopify?.formData || {}),
+        ...normalizeProfileFormServer(existingDb?.formData || {}),
+      };
+
+      const incoming = rawFormData?.step_1 && typeof rawFormData.step_1 === "object" ? rawFormData.step_1 : rawFormData || {};
+      const normalizedForm = normalizeProfileFormServer({
+        ...priorForm,
+        ...incoming,
       });
 
-      let newlyCompleted = false;
-      if (!progress) {
-        progress = await prisma.customerProgress.create({
-          data: {
-            customerId: String(customerId),
-            profileComplete: !!profileComplete,
-            formData: formData || {},
-            rewardGranted: false
+      const alreadyRewarded = Boolean(existingDb?.rewardGranted || existingShopify?.rewardGranted);
+      const isComplete = Boolean(profileComplete);
+
+      // 1. Save metafields to Shopify under `lucira_profile` namespace (same schema as website)
+      try {
+        const metafieldsInput = [
+          {
+            ownerId: gid,
+            namespace: "lucira_profile",
+            key: "profile_complete",
+            type: "boolean",
+            value: isComplete ? "true" : "false",
+          },
+        ];
+
+        const textFields = [
+          ["gender", normalizedForm.gender],
+          ["date_of_birth", normalizedForm.date_of_birth],
+          ["marital_status", normalizedForm.marital_status],
+          ["pincode", normalizedForm.pincode],
+          ["profession", normalizedForm.profession],
+        ];
+
+        if (normalizedForm.marital_status === "Married" && normalizedForm.anniversary_date) {
+          textFields.push(["anniversary_date", normalizedForm.anniversary_date]);
+        }
+
+        for (const [key, val] of textFields) {
+          if (val !== undefined && val !== null && String(val).trim() !== "") {
+            metafieldsInput.push({
+              ownerId: gid,
+              namespace: "lucira_profile",
+              key,
+              type: "single_line_text_field",
+              value: String(val).trim(),
+            });
           }
+        }
+
+        const step1Payload = {
+          gender: normalizedForm.gender ? normalizedForm.gender.toLowerCase() : "",
+          date_of_birth: normalizedForm.date_of_birth || "",
+          marital_status: normalizedForm.marital_status || "",
+          is_married: normalizedForm.marital_status === "Married",
+          anniversary_date: normalizedForm.marital_status === "Married" ? normalizedForm.anniversary_date || "" : "",
+          pincode: normalizedForm.pincode || "",
+          profession: normalizedForm.profession || "",
+          ...(normalizedForm.first_name ? { first_name: normalizedForm.first_name } : {}),
+          ...(normalizedForm.last_name ? { last_name: normalizedForm.last_name } : {}),
+          ...(normalizedForm.email ? { email: normalizedForm.email } : {}),
+          ...(normalizedForm.mobile_number ? { mobile_number: normalizedForm.mobile_number } : {}),
+        };
+
+        metafieldsInput.push({
+          ownerId: gid,
+          namespace: "lucira_profile",
+          key: "profile_step1_about",
+          type: "json",
+          value: JSON.stringify(step1Payload),
         });
-        if (profileComplete) newlyCompleted = true;
-      } else {
-        const wasComplete = progress.profileComplete;
-        progress = await prisma.customerProgress.update({
-          where: { customerId: String(customerId) },
-          data: {
-            profileComplete: !!profileComplete,
-            formData: formData || progress.formData,
-          }
-        });
-        if (!wasComplete && profileComplete) newlyCompleted = true;
+
+        await shopifyAdminFetch(
+          `
+            mutation setCustomerProfileMetafields($metafields: [MetafieldsSetInput!]!) {
+              metafieldsSet(metafields: $metafields) {
+                metafields { key value }
+                userErrors { field message }
+              }
+            }
+          `,
+          { metafields: metafieldsInput }
+        );
+
+        if (normalizedForm.marital_status !== "Married" || !normalizedForm.anniversary_date) {
+          await shopifyAdminFetch(
+            `
+              mutation clearCustomerAnniversary($metafields: [MetafieldIdentifierInput!]!) {
+                metafieldsDelete(metafields: $metafields) {
+                  deletedMetafields { key }
+                  userErrors { field message }
+                }
+              }
+            `,
+            {
+              metafields: [{ ownerId: gid, namespace: "lucira_profile", key: "anniversary_date" }],
+            }
+          ).catch(() => {});
+        }
+      } catch (shopifyErr) {
+        fastify.log.error("Failed to save lucira_profile metafields to Shopify:", shopifyErr);
       }
 
-      // 500 points logic if 100% complete and reward not granted
-      if (progress.profileComplete && !progress.rewardGranted) {
-        // Log & Trigger Nector API here to grant 500 coins.
-        fastify.log.info(`Granting 500 Nector points to customer ${customerId} for profile completion.`);
+      // 2. Save to local Postgres DB (best-effort so DB schema issues never break profile saving)
+      let rewardGranted = alreadyRewarded;
+      try {
+        await prisma.customerProgress.upsert({
+          where: { customerId: String(simpleId) },
+          update: {
+            profileComplete: isComplete,
+            rewardGranted,
+            formData: normalizedForm,
+          },
+          create: {
+            customerId: String(simpleId),
+            profileComplete: isComplete,
+            rewardGranted,
+            formData: normalizedForm,
+          },
+        });
+      } catch (dbErr) {
+        fastify.log.warn("DB customerProgress upsert warning:", dbErr?.message || dbErr);
+      }
+
+      // 3. Grant 500 Nector points if profile is complete and reward not yet granted
+      if (isComplete && !alreadyRewarded) {
+        fastify.log.info(`Granting 500 Nector points to customer ${simpleId} for profile completion.`);
         try {
-          const NECTOR_API_KEY = process.env.NECTOR_API_KEY || "YOUR_NECTOR_REST_API_KEY";
-          const numericId = String(customerId).match(/\d+/)?.[0] || customerId;
-          
-          await fetch(`https://platform.nector.io/api/v1/customers/shopify-${numericId}/wallets/reward`, {
-            method: "POST",
-            headers: { 
-              "Authorization": `Basic ${Buffer.from(NECTOR_API_KEY + ":").toString('base64')}`,
-              "Content-Type": "application/json" 
-            },
-            body: JSON.stringify({
-              value: 500,
-              reason: "Profile Completion Bonus"
-            })
-          });
-          
-          progress = await prisma.customerProgress.update({
-            where: { customerId: String(customerId) },
-            data: { rewardGranted: true }
-          });
+          const NECTOR_API_KEY = process.env.NECTOR_API_KEY;
+          const NECTOR_TRIGGER_ID = process.env.NECTOR_PROFILE_TRIGGER_ID || "bd5142d5-390f-4d32-b988-0d906049b868";
+          if (NECTOR_API_KEY) {
+            const nectorRes = await fetch("https://platform.nector.io/api/v2/merchant/activities", {
+              method: "POST",
+              headers: {
+                "x-apikey": NECTOR_API_KEY,
+                "x-source": "web",
+                "Content-Type": "application/json",
+                Accept: "application/json",
+              },
+              body: JSON.stringify({
+                trigger_id: NECTOR_TRIGGER_ID,
+                customer_id: `shopify-${simpleId}`,
+              }),
+            });
+            if (nectorRes.ok) {
+              rewardGranted = true;
+            }
+          }
+          if (rewardGranted) {
+            try {
+              await prisma.customerProgress.update({
+                where: { customerId: String(simpleId) },
+                data: { rewardGranted: true },
+              });
+            } catch {}
+          }
         } catch (e) {
           fastify.log.error("Failed to grant Nector points:", e);
         }
       }
 
-      return reply.send({ success: true, data: progress });
+      const progressPayload = {
+        customerId: String(simpleId),
+        profileComplete: isComplete,
+        rewardGranted,
+        formData: normalizedForm,
+      };
+
+      return reply.send({
+        success: true,
+        profile_complete: isComplete,
+        form_data: { step_1: normalizedForm },
+        data: progressPayload,
+      });
     } catch (error) {
       fastify.log.error("POST /progress Error:", error);
       return reply.code(500).send({ error: "Failed to update progress" });
