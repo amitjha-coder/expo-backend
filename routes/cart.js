@@ -4,6 +4,7 @@ import { shopifyAdminFetch, shopifyStorefrontFetch } from "../utils/shopify.js";
 import { validateCouponCode } from "../utils/couponValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { getShippingDateValue, parseLeadTimeDays } from "../utils/dispatch.js";
+import { mirrorCartToWebsite } from "../utils/websiteCartMirror.js";
 
 function withCartDispatch(item = {}, inStock) {
   const resolvedInStock = Boolean(inStock);
@@ -124,6 +125,11 @@ function formatCartForFrontend(cart) {
   };
 }
 
+// Single source of truth for a cart line's stock state (matches formatCartForFrontend).
+function isLineInStock(value) {
+  return value !== false && value !== "false";
+}
+
 function stripCartItemHeavyFields(item = {}) {
   const { variantOptions, variants, images, media, ...rest } = item;
   return rest;
@@ -146,6 +152,19 @@ function buildCartQuery(userId, sessionId, context = 'storefront') {
     conditions.push({ sessionId, context });
   }
   return conditions.length === 1 ? conditions[0] : { OR: conditions };
+}
+
+// /get re-prices the cart it read and writes it back. If a /remove or /update landed in
+// between, an unconditional write would resurrect the removed item, so only write when the
+// row is still the version we read (compare-and-set on updatedAt).
+async function persistRepricedCart(cart) {
+  if (!cart?.id) return;
+  const readVersion = cart.updatedAt instanceof Date ? cart.updatedAt : cart.updatedAt ? new Date(cart.updatedAt) : null;
+  if (!readVersion || Number.isNaN(readVersion.getTime())) return;
+  await prisma.cart.updateMany({
+    where: { id: cart.id, updatedAt: readVersion },
+    data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, updatedAt: new Date() },
+  });
 }
 
 function syncInsuranceQuantity(cart) {
@@ -299,6 +318,12 @@ export default async function cartRoutes(fastify) {
       prisma.cart.findFirst({ where: sessionQuery, orderBy: { updatedAt: 'desc' } })
     ]);
 
+    // App carts are stored with both userId and sessionId, so both lookups can return the
+    // same row. Merging a row into itself doubled every quantity and then deleted the cart.
+    if (sessionCart && userCart && sessionCart.id === userCart.id) {
+      return userCart;
+    }
+
     if (sessionCart && sessionCart.items && sessionCart.items.length > 0) {
       if (!userCart) {
         try {
@@ -340,6 +365,7 @@ export default async function cartRoutes(fastify) {
         } catch (e) {
           console.error("Cart merge delete error (likely race condition):", e.message);
         }
+        mirrorCartToWebsite({ userId, items: userCart.items, context });
         return userCart;
       }
     }
@@ -440,7 +466,7 @@ export default async function cartRoutes(fastify) {
         if (cartChanged || cart.items.length !== initialCount) {
           cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
           cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-          await prisma.cart.update({ where: { id: cart.id }, data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, updatedAt: new Date() } });
+          await persistRepricedCart(cart);
         }
       }
       if (cart && source && source !== cart.source && source.startsWith('app')) {
@@ -535,7 +561,7 @@ export default async function cartRoutes(fastify) {
         if (cartChanged || cart.items.length !== initialCount) {
           cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
           cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-          await prisma.cart.update({ where: { id: cart.id }, data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, updatedAt: new Date() } });
+          await persistRepricedCart(cart);
         }
       }
       if (cart && source && source !== cart.source && source.startsWith('app')) {
@@ -754,42 +780,97 @@ export default async function cartRoutes(fastify) {
       });
     }
 
+    mirrorCartToWebsite({ userId, items: cart?.items, context });
     return reply.send(formatCartForFrontend(cart));
   });
 
+  // Resolves the exact cart that /get returns for this identity (merge-aware), so
+  // mutations always hit the cart the shopper is actually looking at.
+  async function resolveIdentityCart(userId, sessionId, context) {
+    let cart = null;
+    if (userId && sessionId) {
+      try {
+        cart = await mergeCartsIfNeeded(userId, sessionId, context);
+      } catch (e) {
+        console.error("resolveIdentityCart merge error:", e.message);
+      }
+    }
+    if (!cart) {
+      cart = await prisma.cart.findFirst({ where: buildCartQuery(userId, sessionId, context), orderBy: { updatedAt: 'desc' } });
+    }
+    return cart;
+  }
+
   // POST /api/cart/remove
   fastify.post('/remove', async (request, reply) => {
-    const { userId, sessionId, variantId, inStock, context = 'storefront' } = request.body;
+    const { userId, sessionId, variantId, inStock, lineId, context = 'storefront' } = request.body || {};
+    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
 
-    const lookupQuery = buildCartQuery(userId, sessionId, context);
-    const cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
+    const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
+    let targetVid = normalizeVid(variantId);
+    // Same stock rule as formatCartForFrontend, so the line the app shows is the line we remove.
+    let targetInStock = inStock === undefined || inStock === null ? undefined : isLineInStock(inStock);
 
-    if (cart) {
-      if (typeof cart.items === 'string') cart.items = JSON.parse(cart.items);
-      if (!Array.isArray(cart.items)) cart.items = [];
-
-      const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
-      const targetVid = normalizeVid(variantId);
-      cart.items = cart.items.filter(i => {
-        const matchVid = normalizeVid(i.variantId) === targetVid;
-        if (inStock !== undefined && matchVid) {
-          const itemInStock = i.inStock !== undefined ? Boolean(i.inStock) : true;
-          const targetInStock = Boolean(inStock);
-          return itemInStock !== targetInStock;
-        }
-        return !matchVid;
-      });
-
-      syncInsuranceQuantity(cart);
-      await syncFreeGiftQuantity(cart);
-
-      cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-      cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-      cart.updatedAt = new Date();
-      await prisma.cart.update({ where: { id: cart.id }, data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, updatedAt: new Date() } });
+    // lineId format from formatCartForFrontend: `${variantId}_instock` | `${variantId}_mto`
+    if (lineId) {
+      const m = String(lineId).match(/^(.*)_(instock|mto)$/);
+      if (m) {
+        if (!targetVid) targetVid = normalizeVid(m[1]);
+        if (targetInStock === undefined) targetInStock = m[2] === 'instock';
+      }
     }
+    if (!targetVid) return reply.code(400).send({ error: 'variantId is required' });
 
-    return reply.send(formatCartForFrontend(cart || { items: [], totalAmount: 0, totalQuantity: 0, context }));
+    try {
+      // Merge guest + user carts first (exactly like /get) so we never edit a stale duplicate.
+      if (userId && sessionId) {
+        try {
+          await mergeCartsIfNeeded(userId, sessionId, context);
+        } catch (e) {
+          console.error("Cart remove merge error:", e.message);
+        }
+      }
+
+      // Remove the line from every cart row belonging to this identity (duplicate rows
+      // with numeric vs gid user ids, or a leftover guest cart, would otherwise bring it back).
+      const carts = await prisma.cart.findMany({ where: buildCartQuery(userId, sessionId, context), orderBy: { updatedAt: 'desc' } });
+
+      for (const row of carts) {
+        let items = typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
+        if (!Array.isArray(items)) items = [];
+        if (!items.some(i => normalizeVid(i.variantId) === targetVid)) continue;
+
+        let nextItems;
+        if (targetInStock !== undefined) {
+          nextItems = items.filter(i => !(normalizeVid(i.variantId) === targetVid && isLineInStock(i.inStock) === targetInStock));
+          // Stored stock flag drifted from what the app displayed → remove by variant.
+          if (nextItems.length === items.length) {
+            nextItems = items.filter(i => normalizeVid(i.variantId) !== targetVid);
+          }
+        } else {
+          nextItems = items.filter(i => normalizeVid(i.variantId) !== targetVid);
+        }
+
+        const working = { ...row, items: nextItems };
+        syncInsuranceQuantity(working);
+        await syncFreeGiftQuantity(working);
+        const totalAmount = working.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
+        const totalQuantity = working.items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+
+        await prisma.cart.update({
+          where: { id: row.id },
+          data: { items: working.items, totalAmount, totalQuantity, updatedAt: new Date() },
+        });
+      }
+
+      const cart = await resolveIdentityCart(userId, sessionId, context);
+      // Without this the website's next cart sync writes the removed item back.
+      mirrorCartToWebsite({ userId, items: cart?.items || [], context });
+      return reply.send(formatCartForFrontend(cart || { items: [], totalAmount: 0, totalQuantity: 0, context }));
+    } catch (err) {
+      console.error("Cart remove error:", err);
+      return reply.code(500).send({ error: "Failed to remove item from cart" });
+    }
   });
 
   // POST /api/cart/update
@@ -983,6 +1064,7 @@ export default async function cartRoutes(fastify) {
       cart.updatedAt = new Date();
       if (source) cart.source = source;
       await prisma.cart.update({ where: { id: cart.id }, data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, source: cart.source, updatedAt: new Date() } });
+      mirrorCartToWebsite({ userId, items: cart.items, context });
     }
 
     return reply.send(formatCartForFrontend(cart || { items: [], totalAmount: 0, totalQuantity: 0, context }));
@@ -1096,6 +1178,7 @@ export default async function cartRoutes(fastify) {
       });
     }
 
+    mirrorCartToWebsite({ userId, items: cart?.items, context });
     return reply.send(formatCartForFrontend(cart));
   });
 
@@ -1145,6 +1228,7 @@ export default async function cartRoutes(fastify) {
       if (cart) {
         await prisma.cart.update({ where: { id: cart.id }, data: { items: [], totalQuantity: 0, totalAmount: 0 } });
       }
+      mirrorCartToWebsite({ userId, items: [], context });
       return { success: true };
     } catch (error) {
       return reply.code(500).send({ error: 'Failed to clear cart' });

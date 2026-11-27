@@ -226,7 +226,11 @@ export default async function customerRoutes(fastify) {
         try {
           const session = await prisma.session.findUnique({ where: { sessionToken } });
           if (session && session.customerId) {
-            request.customerId = `gid://shopify/Customer/${session.customerId}`;
+            if (session.expiresAt && new Date(session.expiresAt) < new Date()) {
+              await prisma.session.delete({ where: { sessionToken } }).catch(() => {});
+            } else {
+              request.customerId = `gid://shopify/Customer/${session.customerId}`;
+            }
           } else {
             // For backward compatibility (if user hasn't logged out yet)
             request.customerAccessToken = sessionToken;
@@ -974,15 +978,38 @@ export default async function customerRoutes(fastify) {
   });
 
   // ── Occasions API ── //
+  function formatOccasionRow(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      id: row.id,
+      occasion_id: row.id,
+      customerId: row.customerId,
+      relationshipName: row.relationshipName || "",
+      relationship_name: row.relationshipName || "",
+      occasionName: row.occasionName || "",
+      occasion_name: row.occasionName || "",
+      occasionTitle: row.occasionTitle || "",
+      occasion_title: row.occasionTitle || "",
+      eventDate: row.eventDate || "",
+      event_date: row.eventDate || "",
+    };
+  }
+
   fastify.get("/occasions", async (request, reply) => {
     try {
-      const customerId = request.query.customerId;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
+      const rawId = request.query?.customerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
+      const gid = `gid://shopify/Customer/${simpleId}`;
+
       const occasions = await prisma.customerOccasion.findMany({
-        where: { customerId: String(customerId) },
-        orderBy: { createdAt: 'desc' }
+        where: {
+          OR: [{ customerId: String(simpleId) }, { customerId: gid }],
+        },
+        orderBy: { createdAt: "desc" },
       });
-      return reply.send({ success: true, data: occasions });
+      return reply.send({ success: true, data: occasions.map(formatOccasionRow) });
     } catch (error) {
       fastify.log.error("GET /occasions Error:", error);
       return reply.code(500).send({ error: "Failed to fetch occasions" });
@@ -991,19 +1018,21 @@ export default async function customerRoutes(fastify) {
 
   fastify.post("/occasions", async (request, reply) => {
     try {
-      const { customerId, relationship_name, occasion_name, occasion_title, event_date } = request.body;
-      if (!customerId) return reply.code(400).send({ error: "customerId is required" });
+      const { customerId: bodyCustomerId, relationship_name, occasion_name, occasion_title, event_date } = request.body || {};
+      const rawId = bodyCustomerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
+      if (!simpleId) return reply.code(400).send({ error: "customerId is required" });
       
       const newOccasion = await prisma.customerOccasion.create({
         data: {
-          customerId: String(customerId),
-          relationshipName: relationship_name,
-          occasionName: occasion_name,
-          occasionTitle: occasion_title,
-          eventDate: event_date,
-        }
+          customerId: String(simpleId),
+          relationshipName: String(relationship_name || "").trim(),
+          occasionName: String(occasion_name || "").trim(),
+          occasionTitle: String(occasion_title || "").trim(),
+          eventDate: String(event_date || "").trim(),
+        },
       });
-      return reply.send({ success: true, data: newOccasion });
+      return reply.send({ success: true, data: formatOccasionRow(newOccasion) });
     } catch (error) {
       fastify.log.error("POST /occasions Error:", error);
       return reply.code(500).send({ error: "Failed to create occasion" });
@@ -1013,11 +1042,14 @@ export default async function customerRoutes(fastify) {
   fastify.delete("/occasions/:id", async (request, reply) => {
     try {
       const { id } = request.params;
-      const { customerId } = request.query;
+      const rawId = request.query?.customerId || request.customerId;
+      const simpleId = extractNumericCustomerId(rawId);
       
       const occasion = await prisma.customerOccasion.findUnique({ where: { id } });
       if (!occasion) return reply.code(404).send({ error: "Occasion not found" });
-      if (occasion.customerId !== String(customerId)) return reply.code(403).send({ error: "Unauthorized" });
+      if (extractNumericCustomerId(occasion.customerId) !== String(simpleId)) {
+        return reply.code(403).send({ error: "Unauthorized" });
+      }
 
       await prisma.customerOccasion.delete({ where: { id } });
       return reply.send({ success: true, message: "Deleted successfully" });

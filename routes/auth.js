@@ -205,7 +205,10 @@ export default async function authRoutes(fastify) {
 
   fastify.post("/login", async (request, reply) => {
      try {
-       const { email, password } = request.body;
+       const { email, password } = request.body || {};
+       if (!email || !password) {
+         return reply.status(400).send({ error: "Email and password are required" });
+       }
        const loginRes = await fetch(
         `https://${SHOP}.myshopify.com/api/2024-10/graphql.json`,
         {
@@ -216,15 +219,18 @@ export default async function authRoutes(fastify) {
           },
           body: JSON.stringify({
             query: `
-              mutation {
-                customerAccessTokenCreate(input: {
-                  email: "${email}",
-                  password: "${password}"
-                }) {
+              mutation customerAccessTokenCreate($input: CustomerAccessTokenCreateInput!) {
+                customerAccessTokenCreate(input: $input) {
                   customerAccessToken { accessToken expiresAt }
                 }
               }
             `,
+            variables: {
+              input: {
+                email: String(email).trim(),
+                password: String(password),
+              },
+            },
           }),
         }
       );
@@ -238,13 +244,16 @@ export default async function authRoutes(fastify) {
          const userRes = await fetch(`https://${SHOP}.myshopify.com/api/2024-10/graphql.json`, {
            method: "POST",
            headers: { "Content-Type": "application/json", "X-Shopify-Storefront-Access-Token": process.env.STOREFRONT_TOKEN },
-           body: JSON.stringify({ query: `query { customer(customerAccessToken: "${token.accessToken}") { id } }` })
+           body: JSON.stringify({
+             query: `query getCustomerByToken($customerAccessToken: String!) { customer(customerAccessToken: $customerAccessToken) { id } }`,
+             variables: { customerAccessToken: token.accessToken },
+           })
          });
          const userData = await userRes.json();
          const customerId = userData?.data?.customer?.id?.replace("gid://shopify/Customer/", "");
 
          if (customerId) {
-           const db = await prisma.session.create({
+           await prisma.session.create({
              data: {
                sessionToken,
                customerId,
@@ -262,6 +271,14 @@ export default async function authRoutes(fastify) {
   });
 
   fastify.post("/logout", async (request, reply) => {
+     try {
+       const authHeader = request.headers?.authorization || "";
+       const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+       const sessionToken = bearerToken || String(request.body?.accessToken || "").trim();
+       if (sessionToken) {
+         await prisma.session.deleteMany({ where: { sessionToken } }).catch(() => {});
+       }
+     } catch (_e) {}
      return reply.send({ success: true });
   });
 

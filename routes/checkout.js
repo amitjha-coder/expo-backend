@@ -7,6 +7,7 @@ import { validateNectorPoints } from "../utils/nectorValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { createPhonePePayment, createPhonePeSdkOrder, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
 import { getShippingDateValue } from "../utils/dispatch.js";
+import { mirrorCartToWebsite } from "../utils/websiteCartMirror.js";
 import fs from 'fs';
 
 // TRIGGER DEPLOYMENT: Push the 20% partial COD math and Custom Line Item Variant ID omission fixes.
@@ -480,7 +481,10 @@ async function createPartialCodOrder({
   gatewayName = "Razorpay",
 }) {
   const rawCartItems = Array.isArray(cart?.items) ? cart.items : [];
+  const INSURANCE_VID = "47709366026458";
+  const isInsuranceItem = (vid) => String(vid || "").includes(INSURANCE_VID);
   let dbLeadByVariant = {};
+  let dbPriceByVariant = {};
   if (rawCartItems.length > 0) {
     try {
       const vids = rawCartItems.map((i) => normalizeVariantId(i.variantId)).filter(Boolean);
@@ -492,26 +496,33 @@ async function createPartialCodOrder({
       for (const v of dbVars) {
         const lt = v?.product?.productMetafields?.lead_time;
         if (lt != null && String(lt).trim() !== "") dbLeadByVariant[v.id] = lt;
+        if (Number(v?.price) > 0) dbPriceByVariant[v.id] = Number(v.price);
       }
     } catch (e) {}
   }
 
   const lineItems = rawCartItems.map((rawItem) => {
+    const normVid = normalizeVariantId(rawItem.variantId);
+    const numVid = getNumericShopifyId(rawItem.variantId);
     const item = {
       ...rawItem,
       leadTime:
-        dbLeadByVariant[normalizeVariantId(rawItem.variantId)] ??
-        dbLeadByVariant[getNumericShopifyId(rawItem.variantId)] ??
+        dbLeadByVariant[normVid] ??
+        dbLeadByVariant[numVid] ??
         rawItem.leadTime,
     };
-    const numericVariantId = getNumericShopifyId(item.variantId);
+    const numericVariantId = numVid;
     const isFree = item.isFreeGift === true ||
       item.properties?._is_free_gift === 'true' ||
       item.properties?.is_free_gift === 'true' ||
       String(item.title || '').toLowerCase().includes('free gold coin') ||
       String(item.variantTitle || '').toLowerCase().includes('free gift');
 
-    const price = isFree ? 0 : Number(item.price || 0);
+    const dbExpectedPrice = dbPriceByVariant[normVid] ?? dbPriceByVariant[numVid] ?? 0;
+    let price = isFree ? 0 : Number(item.price || 0);
+    if (!isFree && dbExpectedPrice > 0 && (price <= 0 || price < dbExpectedPrice)) {
+      price = dbExpectedPrice;
+    }
     const lineItem = {
       quantity: Number(item.quantity || 1),
       price: asMoney(price),
@@ -527,24 +538,49 @@ async function createPartialCodOrder({
     return lineItem;
   });
 
-  const subtotalBeforeDiscount = (cart?.items || []).reduce(
+  const subtotalBeforeDiscount = lineItems.reduce(
     (acc, item) => acc + (Number(item.price || 0) * Number(item.quantity || 1)),
     0
   );
-  const couponDetails = typeof appliedCoupon === "object" ? appliedCoupon : { code: appliedCoupon, value: 0, valueType: "FIXED_AMOUNT" };
+  const couponCodeToVerify = typeof appliedCoupon === "object" ? appliedCoupon?.code : appliedCoupon;
   let couponDiscountAmount = 0;
-  if (appliedCoupon) {
-    if (couponDetails.valueType === "FIXED_AMOUNT") {
-      couponDiscountAmount = Number(couponDetails.value || 0);
-    } else if (couponDetails.valueType === "PERCENTAGE") {
-      couponDiscountAmount = (subtotalBeforeDiscount * Number(couponDetails.value || 0)) / 100;
-    }
+  let verifiedCouponCode = "";
+  if (couponCodeToVerify) {
+    try {
+      const eligibleItems = rawCartItems.filter((i) => !isInsuranceItem(i.variantId));
+      const couponCheck = await validateCouponCode(couponCodeToVerify, eligibleItems);
+      if (couponCheck?.valid) {
+        verifiedCouponCode = couponCodeToVerify;
+        const eligibleSubtotal = lineItems
+          .filter((li) => String(li.variant_id || "") !== INSURANCE_VID)
+          .reduce((acc, li) => acc + (Number(li.price || 0) * Number(li.quantity || 1)), 0);
+        couponDiscountAmount =
+          couponCheck.valueType === "PERCENTAGE"
+            ? (eligibleSubtotal * Number(couponCheck.value || 0)) / 100
+            : Number(couponCheck.value || 0);
+      }
+    } catch (_couponErr) {}
   }
-  const nectorValue = Number(nectorPoints?.fiat_value || 0);
+
+  let nectorValue = 0;
+  const customerUserId = customer?.id || customer?.customerId || null;
+  if (nectorPoints?.coin_value && customerUserId) {
+    try {
+      const nectorCheck = await validateNectorPoints(
+        customerUserId,
+        nectorPoints.coin_value,
+        nectorPoints.fiat_value,
+        subtotalBeforeDiscount
+      );
+      if (nectorCheck?.valid) {
+        nectorValue = Number(nectorCheck.fiatValue || 0);
+      }
+    } catch (_nectorErr) {}
+  }
   const discountCodes = [
     couponDiscountAmount > 0
       ? {
-          code: couponDetails.code || "Coupon Discount",
+          code: verifiedCouponCode || "Coupon Discount",
           amount: asMoney(couponDiscountAmount),
           type: "fixed_amount",
         }
@@ -940,14 +976,6 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
     tags.push("nector_redeem");
   }
 
-  fs.appendFileSync('checkout_debug.log', JSON.stringify({
-    subtotalBeforeDiscount,
-    couponValue,
-    nectorValue,
-    verifiedCouponType,
-    finalDiscount
-  }) + '\n');
-
   const draftOrderInput = {
     lineItems: lineItems,
     appliedDiscount: finalDiscount,
@@ -987,11 +1015,6 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
     }
   `, { input: draftOrderInput });
 
-  fs.appendFileSync('checkout_debug.log', JSON.stringify({
-    draftOrderInput,
-    shopifyDraftData
-  }) + '\n');
-
   const draftOrder = shopifyDraftData.draftOrderCreate.draftOrder;
   const userErrors = shopifyDraftData.draftOrderCreate.userErrors;
 
@@ -1012,6 +1035,7 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
     userId,
     sessionId,
     cart,
+    validatedItems,
   };
 }
 
@@ -1034,14 +1058,79 @@ async function finalizePaidOrder({
   razorpayPaymentId,
   razorpaySignature = null,
   gatewayName = "Razorpay",
+  cartSnapshot = null,
 }) {
   const reply_ = (status, payload) => ({ status, body: payload });
 
+  // Idempotency guard: if this payment or gateway order already created a Shopify order, reuse it.
+  const existingOrderLookup = [
+    ...(razorpayPaymentId ? [{ razorpayPaymentId }] : []),
+    ...(razorpayOrderId ? [{ razorpayOrderId }] : []),
+  ];
+  if (existingOrderLookup.length > 0) {
+    const existingPaymentRow = await prisma.shopifyOrderPayment.findFirst({
+      where: { OR: existingOrderLookup },
+    });
+    if (existingPaymentRow?.shopifyOrderId) {
+      return reply_(200, {
+        success: true,
+        shopifyOrderId: existingPaymentRow.shopifyOrderId,
+        shopifyOrderName: existingPaymentRow.shopifyOrderName,
+      });
+    }
+  }
+
   const cartLookup = buildCartLookup({ userId, sessionId });
-  const cart = await prisma.cart.findFirst({ where: cartLookup, orderBy: { updatedAt: 'desc' } });
+  const dbCart = await prisma.cart.findFirst({ where: cartLookup, orderBy: { updatedAt: 'desc' } });
+  let cart =
+    dbCart && Array.isArray(dbCart.items) && dbCart.items.length > 0
+      ? dbCart
+      : cartSnapshot && Array.isArray(cartSnapshot.items) && cartSnapshot.items.length > 0
+        ? cartSnapshot
+        : dbCart;
+
   const resolvedOrderSource = resolveOrderSource(request, body, cart);
 
   if (paymentMethod.type === "partial_cod") {
+    if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) {
+      try {
+        const draftData = await shopifyAdminFetch(`
+          query getDraftOrder($id: ID!) {
+            draftOrder(id: $id) {
+              lineItems(first: 50) {
+                nodes {
+                  title
+                  quantity
+                  originalUnitPriceSet { shopMoney { amount } }
+                  variant { id }
+                  customAttributes { key value }
+                }
+              }
+            }
+          }
+        `, { id: draftId });
+        const nodes = draftData?.draftOrder?.lineItems?.nodes || [];
+        if (nodes.length > 0) {
+          cart = {
+            items: nodes.map((n) => ({
+              title: n.title,
+              quantity: n.quantity,
+              price: Number(n.originalUnitPriceSet?.shopMoney?.amount || 0),
+              variantId: n.variant?.id,
+              properties: (n.customAttributes || []).reduce((acc, a) => {
+                acc[a.key] = a.value;
+                return acc;
+              }, {}),
+            })),
+            userId,
+            sessionId,
+          };
+        }
+      } catch (reconstructErr) {
+        console.warn("Could not reconstruct cart from draft order for Partial COD:", reconstructErr.message);
+      }
+    }
+
     const partialOrder = await createPartialCodOrder({
       cart,
       customer: body?.customer,
@@ -1115,6 +1204,7 @@ async function finalizePaidOrder({
     if (targetCart) {
       await prisma.cart.update({ where: { id: targetCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
     }
+    mirrorCartToWebsite({ userId, items: [] });
 
     return reply_(200, {
       success: true,
@@ -1207,8 +1297,28 @@ async function finalizePaidOrder({
     if (existingCart) {
       await prisma.cart.update({ where: { id: existingCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
     }
+    mirrorCartToWebsite({ userId, items: [] });
+    let completedOrderId = payload?.draftOrder?.order?.id || null;
+    let completedOrderName = payload?.draftOrder?.order?.name || null;
+    if (!completedOrderId) {
+      try {
+        const completedDraft = await shopifyAdminFetch(`
+          query getCompletedDraftOrder($id: ID!) {
+            draftOrder(id: $id) {
+              order { id name }
+            }
+          }
+        `, { id: draftId });
+        completedOrderId = completedDraft?.draftOrder?.order?.id || null;
+        completedOrderName = completedDraft?.draftOrder?.order?.name || null;
+      } catch (_e) {
+        // best-effort lookup
+      }
+    }
     return reply_(200, {
       success: true,
+      shopifyOrderId: completedOrderId,
+      shopifyOrderName: completedOrderName,
       message: "Order already completed"
     });
   }
@@ -1279,6 +1389,7 @@ async function finalizePaidOrder({
   if (targetCart) {
     await prisma.cart.update({ where: { id: targetCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
   }
+  mirrorCartToWebsite({ userId, items: [] });
 
   return reply_(200, {
     success: true,
@@ -1287,16 +1398,48 @@ async function finalizePaidOrder({
   });
 }
 
-/* ===================== PhonePe (UPI) — same flow as the website ===================== */
+/* ===================== PhonePe & Razorpay Atomic Reconciliation ===================== */
 
-// Pending PhonePe sessions live in the key/value `settings` table (only ever read by
-// exact key), so no schema change is needed: key = `phonepe_order:<merchantOrderId>`.
+// Pending payment sessions live in the key/value `settings` table (only ever read by
+// exact key or prefix), so no schema change is needed:
+//   PhonePe:  key = `phonepe_order:<merchantOrderId>`
+//   Razorpay: key = `razorpay_order:<razorpayOrderId>`
 const PHONEPE_KEY_PREFIX = "phonepe_order:";
+const RAZORPAY_KEY_PREFIX = "razorpay_order:";
 // Website rule: UPI full payment only up to ₹1,00,000 (the Partial COD advance is exempt).
 const PHONEPE_UPI_MAX_AMOUNT = 100000;
-// A PROCESSING claim older than this is treated as failed. It is never retried
-// automatically, so a crash mid-way can't create a second Shopify order.
+// A PROCESSING claim older than this is treated as stale.
 const PHONEPE_STALE_PROCESSING_MS = 3 * 60 * 1000;
+// Unpaid sessions older than this are expired by the sweep (never ones whose payment was confirmed).
+const PENDING_EXPIRY_MS = 60 * 60 * 1000;
+
+// When the gateway confirms a payment but the Shopify draft could not be completed (Shopify
+// error, server restart, network…), the record goes to "RETRY" and is retried with back-off
+// instead of being left as a draft. After FINALIZE_MAX_ATTEMPTS it becomes "ERROR" for manual review.
+const FINALIZE_MAX_ATTEMPTS = 25;
+
+function finalizeRetryDelayMs(attempts) {
+  return Math.min(30 * 60 * 1000, 30 * 1000 * 2 ** Math.max(0, attempts - 1));
+}
+
+function buildRetryRecord(record, error) {
+  const attempts = Number(record?.finalizeAttempts || 0) + 1;
+  const giveUp = attempts >= FINALIZE_MAX_ATTEMPTS;
+  const message = String(error?.message || error || "Unknown error").slice(0, 500);
+  return {
+    ...record,
+    status: giveUp ? "ERROR" : "RETRY",
+    paymentConfirmed: true,
+    finalizeAttempts: attempts,
+    lastError: message,
+    ...(giveUp ? { error: message } : {}),
+    nextRetryAt: new Date(Date.now() + finalizeRetryDelayMs(attempts)).toISOString(),
+  };
+}
+
+function isRetryDue(record) {
+  return !record?.nextRetryAt || Date.now() >= new Date(record.nextRetryAt).getTime();
+}
 
 function phonePeReturnUrl(request, body, merchantOrderId) {
   let base = process.env.PHONEPE_APP_RETURN_BASE_URL || "";
@@ -1351,10 +1494,39 @@ function phonePeRecordResponse(record) {
       },
     };
   }
-  return { status: 200, body: { success: false, state: "PENDING", processing: record.status === "PROCESSING" } };
+  return {
+    status: 200,
+    body: { success: false, state: "PENDING", processing: record.status === "PROCESSING" || record.status === "RETRY" },
+  };
 }
 
-// Wait for another request that is already finalizing this payment.
+function razorpayRecordResponse(record) {
+  if (record?.status === "COMPLETED") {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        state: "COMPLETED",
+        razorpayOrderId: record.razorpayOrderId,
+        paymentId: record.result?.paymentId || null,
+        shopifyOrderId: record.result?.shopifyOrderId || null,
+        shopifyOrderName: record.result?.shopifyOrderName || null,
+      },
+    };
+  }
+  if (record?.status === "FAILED") {
+    return {
+      status: 200,
+      body: { success: false, state: "FAILED", message: record.failureMessage || "Payment failed or was cancelled" },
+    };
+  }
+  return {
+    status: 200,
+    body: { success: false, state: "PENDING", processing: record?.status === "PROCESSING" || record?.status === "RETRY" },
+  };
+}
+
+// Wait for another request/worker that is already finalizing this payment.
 async function waitForPhonePeFinalization(key, timeoutMs = 12000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -1366,7 +1538,691 @@ async function waitForPhonePeFinalization(key, timeoutMs = 12000) {
   return row?.value || null;
 }
 
+/**
+ * Atomically checks PhonePe order status and converts the Shopify Draft Order into
+ * a Shopify Order if state === "COMPLETED". Safe to call concurrently from client
+ * polling, return URL redirect, webhook, and server background watcher.
+ */
+async function reconcilePhonePeOrder(merchantOrderId, request = null) {
+  const key = PHONEPE_KEY_PREFIX + merchantOrderId;
+  const row = await prisma.setting.findUnique({ where: { key } });
+  if (!row?.value) {
+    return { status: 404, body: { error: "Payment not found" } };
+  }
+  let record = row.value;
+
+  if (record.status === "PROCESSING") {
+    const age = Date.now() - new Date(record.processingAt || 0).getTime();
+    if (age > PHONEPE_STALE_PROCESSING_MS) {
+      // Recover if the order actually succeeded before timing out; otherwise reset to PENDING so a retry can complete it.
+      const existing = await prisma.shopifyOrderPayment.findFirst({ where: { razorpayOrderId: merchantOrderId } });
+      if (existing?.shopifyOrderId) {
+        record = {
+          ...record,
+          status: "COMPLETED",
+          result: {
+            transactionId: existing.razorpayPaymentId || merchantOrderId,
+            shopifyOrderId: existing.shopifyOrderId,
+            shopifyOrderName: existing.shopifyOrderName,
+          },
+        };
+        await savePhonePeRecord(key, record);
+        return phonePeRecordResponse(record);
+      }
+      record = { ...record, status: "PENDING" };
+      await savePhonePeRecord(key, record);
+    } else {
+      record = (await waitForPhonePeFinalization(key)) || record;
+    }
+  }
+
+  if (record.status === "EXPIRED") {
+    record = { ...record, status: "PENDING" };
+    await savePhonePeRecord(key, record);
+  }
+
+  // Paid but the Shopify order could not be created yet: wait for the back-off window.
+  if (record.status === "RETRY" && !isRetryDue(record)) {
+    return phonePeRecordResponse(record);
+  }
+
+  if (record.status !== "PENDING" && record.status !== "RETRY") {
+    return phonePeRecordResponse(record);
+  }
+  const claimableStatus = record.status;
+
+  const phonePeStatus = await getPhonePeOrderStatus(merchantOrderId);
+  const state = phonePeStatus?.state;
+
+  if (state === "FAILED") {
+    const failureMessage =
+      phonePeStatus?.paymentDetails?.[0]?.detailedErrorCode ||
+      phonePeStatus?.errorCode ||
+      "Payment failed or was cancelled";
+    await prisma.setting.updateMany({
+      where: { key, value: { path: ["status"], equals: claimableStatus } },
+      data: {
+        value: { ...record, status: "FAILED", failureMessage, phonepeState: state, updatedAt: new Date().toISOString() },
+      },
+    });
+    return { status: 200, body: { success: false, state: "FAILED", message: "Payment failed or was cancelled" } };
+  }
+
+  if (state !== "COMPLETED") {
+    return { status: 200, body: { success: false, state: state || "PENDING" } };
+  }
+
+  // COMPLETED: claim atomically so concurrent polls/webhooks/watchers can never create two orders.
+  const claimed = {
+    ...record,
+    status: "PROCESSING",
+    processingAt: new Date().toISOString(),
+    phonepeState: state,
+  };
+  const claim = await prisma.setting.updateMany({
+    where: { key, value: { path: ["status"], equals: claimableStatus } },
+    data: { value: claimed },
+  });
+  if (claim.count === 0) {
+    const latest = (await waitForPhonePeFinalization(key)) || record;
+    return phonePeRecordResponse(latest);
+  }
+  record = claimed;
+
+  // retry=true: the payment is confirmed, so keep retrying the Shopify order (with back-off)
+  // instead of leaving it as a draft. retry=false: terminal (e.g. amount mismatch).
+  const markError = async (error, retry = true) => {
+    record = retry
+      ? buildRetryRecord(record, error)
+      : { ...record, status: "ERROR", paymentConfirmed: true, error: String(error?.message || error) };
+    await savePhonePeRecord(key, record);
+    console.error(`[PhonePe Reconcile] ${merchantOrderId} (${record.status}, attempt ${record.finalizeAttempts || 1}):`, error);
+    return phonePeRecordResponse(record);
+  };
+
+  const paymentDetails = Array.isArray(phonePeStatus.paymentDetails) ? phonePeStatus.paymentDetails : [];
+  const paidAttempt = paymentDetails.find((d) => d?.state === "COMPLETED") || paymentDetails[0] || {};
+  const transactionId = paidAttempt.transactionId || phonePeStatus.orderId || merchantOrderId;
+  const paidPaise = Number(phonePeStatus.amount ?? paidAttempt.amount ?? 0);
+
+  // Same payment already turned into an order → reuse it.
+  let liveDraft;
+  try {
+    const existingPayment = await prisma.shopifyOrderPayment.findFirst({
+      where: { OR: [{ razorpayPaymentId: transactionId }, { razorpayOrderId: merchantOrderId }] },
+    });
+    if (existingPayment) {
+      record = {
+        ...record,
+        status: "COMPLETED",
+        result: {
+          transactionId,
+          shopifyOrderId: existingPayment.shopifyOrderId,
+          shopifyOrderName: existingPayment.shopifyOrderName,
+        },
+      };
+      await savePhonePeRecord(key, record);
+      return phonePeRecordResponse(record);
+    }
+
+    liveDraft = (await shopifyAdminFetch(`
+      query getDraftOrder($id: ID!) {
+        draftOrder(id: $id) {
+          id
+          status
+          totalPrice
+          order { id name }
+        }
+      }
+    `, { id: record.draftId }))?.draftOrder;
+  } catch (lookupError) {
+    // Never leave the claim stuck in PROCESSING on a transient DB/Shopify error.
+    return markError(lookupError, true);
+  }
+
+  if (!liveDraft) return markError("Draft order not found", true);
+  if (liveDraft.status === "COMPLETED" && liveDraft.order?.id) {
+    record = {
+      ...record,
+      status: "COMPLETED",
+      result: {
+        transactionId,
+        shopifyOrderId: liveDraft.order.id,
+        shopifyOrderName: liveDraft.order.name,
+      },
+    };
+    await savePhonePeRecord(key, record);
+    return phonePeRecordResponse(record);
+  }
+  if (liveDraft.status !== "OPEN") return markError(`Draft order is ${liveDraft.status}`, false);
+
+  const expectedPaise = toSubunits(
+    buildPaymentMethod({ paymentMethod: { type: record.paymentMethod?.type } }, liveDraft.totalPrice).prepaidAmount
+  );
+  if (paidPaise < expectedPaise) {
+    return markError(`Amount mismatch: paid ${paidPaise} paise, expected ${expectedPaise} paise`, false);
+  }
+
+  let result;
+  try {
+    result = await finalizePaidOrder({
+      request,
+      body: record.body || {},
+      userId: record.userId,
+      sessionId: record.sessionId,
+      draftId: record.draftId,
+      paymentMethod: record.paymentMethod,
+      nectorPoints: record.body?.nectorPoints || null,
+      razorpayOrderId: merchantOrderId,
+      razorpayPaymentId: transactionId,
+      gatewayName: "PhonePe",
+      cartSnapshot: record.cartSnapshot || null,
+    });
+  } catch (finalizeError) {
+    return markError(finalizeError?.message || finalizeError, true);
+  }
+
+  if (result.status !== 200 || !result.body?.success) {
+    // Money is already taken: Shopify userErrors are often transient, so retry with back-off.
+    return markError(result.body?.error || `Finalize failed (${result.status})`, true);
+  }
+
+  record = {
+    ...record,
+    status: "COMPLETED",
+    result: {
+      transactionId,
+      shopifyOrderId: result.body.shopifyOrderId || null,
+      shopifyOrderName: result.body.shopifyOrderName || null,
+    },
+  };
+  await savePhonePeRecord(key, record);
+  return phonePeRecordResponse(record);
+}
+
+/**
+ * Atomically verifies a Razorpay order/payment against the Razorpay API and completes
+ * the Shopify Draft Order. Safe to call concurrently from `/verify-payment`,
+ * `/razorpay/check-order`, `/razorpay/webhook`, and the server background watcher.
+ */
+async function reconcileRazorpayOrder(
+  razorpayOrderId,
+  {
+    razorpayPaymentId = "",
+    razorpaySignature = "",
+    draftId: fallbackDraftId = null,
+    userId: fallbackUserId = null,
+    sessionId: fallbackSessionId = null,
+    body: fallbackBody = null,
+    request = null,
+    requireSignature = false,
+  } = {}
+) {
+  const key = RAZORPAY_KEY_PREFIX + razorpayOrderId;
+  const keyId = process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "";
+  const secret = process.env.RAZORPAY_KEY_SECRET || "";
+
+  if (!keyId || !secret) {
+    return { status: 500, body: { error: "Razorpay credentials not configured" } };
+  }
+
+  if (requireSignature) {
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      return { status: 400, body: { error: "Payment details are incomplete" } };
+    }
+    if (!verifyRazorpaySignature({ razorpayOrderId, razorpayPaymentId, razorpaySignature, secret })) {
+      console.error("Razorpay signature verification failed");
+      return { status: 400, body: { error: "Invalid payment signature" } };
+    }
+  }
+
+  const row = await prisma.setting.findUnique({ where: { key } });
+  let record = row?.value || null;
+
+  if (record?.status === "PROCESSING") {
+    const age = Date.now() - new Date(record.processingAt || 0).getTime();
+    if (age > PHONEPE_STALE_PROCESSING_MS) {
+      record = { ...record, status: "PENDING" };
+      await savePhonePeRecord(key, record);
+    } else {
+      record = (await waitForPhonePeFinalization(key)) || record;
+    }
+  }
+
+  if (record?.status === "COMPLETED" && record.result?.shopifyOrderId) {
+    return razorpayRecordResponse(record);
+  }
+
+  // Paid but the Shopify order could not be created yet: wait for the back-off window
+  // (a customer-initiated /verify-payment with a signature always tries immediately).
+  if (record?.status === "RETRY" && !requireSignature && !isRetryDue(record)) {
+    return razorpayRecordResponse(record);
+  }
+
+  // Check if this order or payment was already finalized in shopify_order_payments.
+  const existingByOrder = await prisma.shopifyOrderPayment.findFirst({
+    where: { razorpayOrderId },
+  });
+  if (existingByOrder?.shopifyOrderId) {
+    if (record && record.status !== "COMPLETED") {
+      record = {
+        ...record,
+        status: "COMPLETED",
+        result: {
+          paymentId: existingByOrder.razorpayPaymentId,
+          shopifyOrderId: existingByOrder.shopifyOrderId,
+          shopifyOrderName: existingByOrder.shopifyOrderName,
+        },
+      };
+      await savePhonePeRecord(key, record);
+    }
+    return {
+      status: 200,
+      body: {
+        success: true,
+        state: "COMPLETED",
+        razorpayOrderId,
+        paymentId: existingByOrder.razorpayPaymentId,
+        shopifyOrderId: existingByOrder.shopifyOrderId,
+        shopifyOrderName: existingByOrder.shopifyOrderName,
+      },
+    };
+  }
+
+  if (razorpayPaymentId) {
+    const existingByPayment = await prisma.shopifyOrderPayment.findFirst({
+      where: { razorpayPaymentId },
+    });
+    if (existingByPayment) {
+      if (existingByPayment.razorpayOrderId && existingByPayment.razorpayOrderId !== razorpayOrderId) {
+        console.warn("Cross-order payment replay blocked:", { razorpayPaymentId, razorpayOrderId });
+        return { status: 400, body: { error: "Payment has already been processed for another order" } };
+      }
+      return {
+        status: 200,
+        body: {
+          success: true,
+          state: "COMPLETED",
+          razorpayOrderId,
+          paymentId: existingByPayment.razorpayPaymentId,
+          shopifyOrderId: existingByPayment.shopifyOrderId,
+          shopifyOrderName: existingByPayment.shopifyOrderName,
+        },
+      };
+    }
+  }
+
+  const basicAuth = `Basic ${Buffer.from(`${keyId}:${secret}`).toString("base64")}`;
+  let rzpPayment = null;
+
+  if (razorpayPaymentId) {
+    const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}`, {
+      headers: { Authorization: basicAuth },
+    });
+    if (!rzpRes.ok) {
+      console.error("Failed to verify payment with Razorpay API:", razorpayPaymentId, rzpRes.status);
+      return { status: 400, body: { error: "Unable to verify payment with gateway" } };
+    }
+    rzpPayment = await rzpRes.json();
+  } else {
+    // Background / order-id check: fetch payments for this Razorpay order directly from Razorpay.
+    const rzpOrderPaymentsRes = await fetch(
+      `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}/payments`,
+      { headers: { Authorization: basicAuth } }
+    );
+    if (!rzpOrderPaymentsRes.ok) {
+      return { status: 200, body: { success: false, state: "PENDING" } };
+    }
+    const rzpOrderPaymentsData = await rzpOrderPaymentsRes.json().catch(() => ({}));
+    const items = Array.isArray(rzpOrderPaymentsData?.items) ? rzpOrderPaymentsData.items : [];
+    rzpPayment =
+      items.find((p) => p?.order_id === razorpayOrderId && p?.status === "captured") ||
+      items.find((p) => p?.order_id === razorpayOrderId && p?.status === "authorized") ||
+      null;
+
+    if (!rzpPayment) {
+      return { status: 200, body: { success: false, state: "PENDING" } };
+    }
+    razorpayPaymentId = String(rzpPayment.id || "").trim();
+  }
+
+  if (rzpPayment.status !== "captured" && rzpPayment.status !== "authorized") {
+    if (requireSignature) {
+      return { status: 400, body: { error: `Payment is not successful (status: ${rzpPayment.status})` } };
+    }
+    return { status: 200, body: { success: false, state: "PENDING" } };
+  }
+
+  if (rzpPayment.order_id !== razorpayOrderId) {
+    console.error("Razorpay order ID mismatch:", { received: rzpPayment.order_id, expected: razorpayOrderId });
+    return { status: 400, body: { error: "Payment order mismatch" } };
+  }
+
+  // If payment is authorized (not yet captured), attempt best-effort capture so it never auto-refunds.
+  if (rzpPayment.status === "authorized" && rzpPayment.id && rzpPayment.amount) {
+    try {
+      const capRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(rzpPayment.id)}/capture`, {
+        method: "POST",
+        headers: {
+          Authorization: basicAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: Number(rzpPayment.amount),
+          currency: rzpPayment.currency || "INR",
+        }),
+      });
+      if (capRes.ok) {
+        const captured = await capRes.json().catch(() => null);
+        if (captured?.status === "captured") {
+          rzpPayment = captured;
+        }
+      }
+    } catch (_capErr) {
+      // Auto-capture may already be running on Razorpay's side
+    }
+  }
+
+  // Claim atomic PENDING -> PROCESSING lock if a setting record exists.
+  if (record) {
+    if (record.status === "EXPIRED") {
+      record = { ...record, status: "PENDING" };
+      await savePhonePeRecord(key, record);
+    }
+    if (record.status === "PROCESSING") {
+      // Another worker still holds a fresh claim: don't run in parallel.
+      return razorpayRecordResponse(record);
+    }
+    const claimed = {
+      ...record,
+      status: "PROCESSING",
+      processingAt: new Date().toISOString(),
+    };
+    // Compare-and-set on the status we just read (PENDING, RETRY or a manual retry of ERROR).
+    const claim = await prisma.setting.updateMany({
+      where: { key, value: { path: ["status"], equals: record.status } },
+      data: { value: claimed },
+    });
+    if (claim.count === 0) {
+      // Someone else (webhook / poll / watcher) owns the claim: never finalize in parallel.
+      const latest = (await waitForPhonePeFinalization(key)) || record;
+      return razorpayRecordResponse(latest);
+    }
+    record = claimed;
+  }
+
+  // The payment is verified at this point, so a failure must schedule a retry
+  // (never fall back to plain PENDING, which the sweep would expire after an hour).
+  const releaseLock = async (error = "Finalize failed") => {
+    if (record) {
+      record = buildRetryRecord(record, error);
+      await savePhonePeRecord(key, record).catch(() => {});
+      console.error(`[Razorpay Reconcile] ${razorpayOrderId} (${record.status}, attempt ${record.finalizeAttempts}):`, error?.message || error);
+    }
+  };
+
+  const draftId = record?.draftId || fallbackDraftId;
+  const userId = record?.userId || normalizeUserId(fallbackUserId);
+  const sessionId = record?.sessionId || fallbackSessionId || null;
+  const mergedBody = {
+    ...(record?.body || {}),
+    ...(fallbackBody || {}),
+    customer: fallbackBody?.customer || record?.body?.customer || null,
+    shippingAddress: fallbackBody?.shippingAddress || record?.body?.shippingAddress || null,
+    billingAddress: fallbackBody?.billingAddress || record?.body?.billingAddress || null,
+    appliedCoupon: fallbackBody?.appliedCoupon || record?.body?.appliedCoupon || null,
+    nectorPoints: fallbackBody?.nectorPoints || record?.body?.nectorPoints || null,
+    paymentMethod: fallbackBody?.paymentMethod || record?.paymentMethod || { type: "razorpay" },
+  };
+
+  if (!draftId) {
+    await releaseLock("Draft order reference is missing");
+    return { status: 400, body: { error: "Draft order reference is missing" } };
+  }
+
+  let liveDraftData;
+  try {
+    liveDraftData = await shopifyAdminFetch(`
+      query getDraftOrder($id: ID!) {
+        draftOrder(id: $id) {
+          id
+          status
+          totalPrice
+          order { id name }
+        }
+      }
+    `, { id: draftId });
+  } catch (lookupError) {
+    await releaseLock(lookupError);
+    throw lookupError;
+  }
+
+  const liveDraft = liveDraftData?.draftOrder;
+  if (!liveDraft) {
+    await releaseLock("Draft order not found");
+    return { status: 404, body: { error: "Draft order not found" } };
+  }
+
+  if (liveDraft.status === "COMPLETED" && liveDraft.order?.id) {
+    if (record) {
+      record = {
+        ...record,
+        status: "COMPLETED",
+        result: {
+          paymentId: razorpayPaymentId,
+          shopifyOrderId: liveDraft.order.id,
+          shopifyOrderName: liveDraft.order.name,
+        },
+      };
+      await savePhonePeRecord(key, record);
+    }
+    return {
+      status: 200,
+      body: {
+        success: true,
+        state: "COMPLETED",
+        razorpayOrderId,
+        paymentId: razorpayPaymentId,
+        shopifyOrderId: liveDraft.order.id,
+        shopifyOrderName: liveDraft.order.name,
+      },
+    };
+  }
+
+  if (liveDraft.status !== "OPEN") {
+    await releaseLock(`Draft order is ${liveDraft.status}`);
+    return { status: 400, body: { error: "Draft order is already completed or closed" } };
+  }
+
+  const verifiedPaymentMethod = buildPaymentMethod(mergedBody, liveDraft.totalPrice);
+  const expectedAmountInSubunits = toSubunits(verifiedPaymentMethod.prepaidAmount);
+
+  if (Number(rzpPayment.amount) < expectedAmountInSubunits) {
+    console.error("PAYMENT AMOUNT TAMPERING DETECTED:", {
+      paidAmountPaise: rzpPayment.amount,
+      expectedAmountPaise: expectedAmountInSubunits,
+      razorpayPaymentId,
+      draftId,
+    });
+    await releaseLock(`Amount mismatch: paid ${rzpPayment.amount} paise, expected ${expectedAmountInSubunits} paise`);
+    return {
+      status: 400,
+      body: {
+        error: "Payment amount does not match order total",
+        expected: expectedAmountInSubunits / 100,
+        paid: rzpPayment.amount / 100,
+      },
+    };
+  }
+
+  let result;
+  try {
+    result = await finalizePaidOrder({
+      request,
+      body: mergedBody,
+      userId,
+      sessionId,
+      draftId,
+      paymentMethod: verifiedPaymentMethod,
+      nectorPoints: mergedBody?.nectorPoints || null,
+      razorpayOrderId,
+      razorpayPaymentId,
+      razorpaySignature: razorpaySignature || null,
+      gatewayName: "Razorpay",
+      cartSnapshot: record?.cartSnapshot || null,
+    });
+  } catch (err) {
+    await releaseLock(err);
+    throw err;
+  }
+
+  if (result.status === 200 && result.body?.success) {
+    if (record) {
+      record = {
+        ...record,
+        status: "COMPLETED",
+        result: {
+          paymentId: razorpayPaymentId,
+          shopifyOrderId: result.body.shopifyOrderId || null,
+          shopifyOrderName: result.body.shopifyOrderName || null,
+        },
+      };
+      await savePhonePeRecord(key, record).catch(() => {});
+    }
+    return {
+      status: 200,
+      body: {
+        ...result.body,
+        state: "COMPLETED",
+        razorpayOrderId,
+        paymentId: razorpayPaymentId,
+      },
+    };
+  }
+
+  await releaseLock(result.body?.error || `Finalize failed (${result.status})`);
+  return result;
+}
+
+// Active per-order background watchers so orders finalize within seconds of payment
+// completion even if the customer closes the app or does not wait for the success screen.
+const activeBackgroundWatchers = new Set();
+let pendingSweepIntervalStarted = false;
+
+function scheduleOrderBackgroundReconciliation(type, orderId) {
+  if (!orderId) return;
+  const watcherKey = `${type}:${orderId}`;
+  if (activeBackgroundWatchers.has(watcherKey)) return;
+  activeBackgroundWatchers.add(watcherKey);
+
+  const startedAt = Date.now();
+  const maxDurationMs = 15 * 60 * 1000; // 15 minutes
+
+  const step = async () => {
+    try {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed > maxDurationMs) {
+        activeBackgroundWatchers.delete(watcherKey);
+        return;
+      }
+
+      const res =
+        type === "phonepe"
+          ? await reconcilePhonePeOrder(orderId, null)
+          : await reconcileRazorpayOrder(orderId, {});
+
+      const state = res?.body?.state;
+      if (res?.body?.success || state === "COMPLETED" || state === "FAILED" || state === "ERROR" || res?.status === 404) {
+        activeBackgroundWatchers.delete(watcherKey);
+        return;
+      }
+    } catch (err) {
+      console.warn(`[Background Reconcile] ${watcherKey} transient error:`, err?.message || err);
+    }
+
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > maxDurationMs) {
+      activeBackgroundWatchers.delete(watcherKey);
+      return;
+    }
+    const nextDelayMs = elapsed < 3 * 60 * 1000 ? 4000 : 10000;
+    const timer = setTimeout(step, nextDelayMs);
+    timer.unref?.();
+  };
+
+  const initialTimer = setTimeout(step, 4000);
+  initialTimer.unref?.();
+}
+
+function startPendingPaymentsSweep() {
+  if (pendingSweepIntervalStarted) return;
+  pendingSweepIntervalStarted = true;
+
+  const sweep = async () => {
+    try {
+      // PENDING   → normal watch (or expire if abandoned & unpaid)
+      // RETRY     → paid, Shopify order not created yet → retry when due
+      // PROCESSING→ a claim left behind by a crash/restart → reconcile resets it once stale
+      const statusFilter = (status) => ({ value: { path: ["status"], equals: status } });
+      const openRows = await prisma.setting.findMany({
+        where: {
+          AND: [
+            {
+              OR: [
+                { key: { startsWith: PHONEPE_KEY_PREFIX } },
+                { key: { startsWith: RAZORPAY_KEY_PREFIX } },
+              ],
+            },
+            { OR: [statusFilter("PENDING"), statusFilter("RETRY"), statusFilter("PROCESSING")] },
+          ],
+        },
+        take: 1000,
+      });
+
+      const now = Date.now();
+      for (const row of openRows) {
+        const val = row?.value;
+        if (!val) continue;
+        const createdAtMs = new Date(val.createdAt || 0).getTime();
+        const ageMs = createdAtMs > 0 ? now - createdAtMs : 0;
+
+        if (val.status === "PENDING" && ageMs > PENDING_EXPIRY_MS && !val.paymentConfirmed) {
+          // Expire abandoned unpaid sessions (compare-and-set so a concurrent claim is never overwritten).
+          // A late payment still completes: webhooks/polls turn EXPIRED back into PENDING.
+          await prisma.setting
+            .updateMany({
+              where: { key: row.key, ...statusFilter("PENDING") },
+              data: { value: { ...val, status: "EXPIRED", updatedAt: new Date().toISOString() } },
+            })
+            .catch(() => {});
+          continue;
+        }
+        if (val.status === "RETRY" && !isRetryDue(val)) continue;
+        if (val.status === "PROCESSING") {
+          const processingAge = now - new Date(val.processingAt || 0).getTime();
+          if (processingAge <= PHONEPE_STALE_PROCESSING_MS) continue;
+        }
+
+        if (row.key.startsWith(PHONEPE_KEY_PREFIX) && val.merchantOrderId) {
+          scheduleOrderBackgroundReconciliation("phonepe", val.merchantOrderId);
+        } else if (row.key.startsWith(RAZORPAY_KEY_PREFIX) && val.razorpayOrderId) {
+          scheduleOrderBackgroundReconciliation("razorpay", val.razorpayOrderId);
+        }
+      }
+    } catch (err) {
+      console.warn("[Pending Payments Sweep] Warning:", err?.message || err);
+    }
+  };
+
+  const initial = setTimeout(sweep, 5000);
+  initial.unref?.();
+  const interval = setInterval(sweep, 45000);
+  interval.unref?.();
+}
+
 export default async function checkoutRoutes(fastify) {
+  startPendingPaymentsSweep();
+
   fastify.post("/create-order", async (request, reply) => {
     try {
       const body = request.body;
@@ -1382,7 +2238,7 @@ export default async function checkoutRoutes(fastify) {
       if (prepared.error) {
         return reply.status(prepared.error.status).send(prepared.error.body);
       }
-      const { draftOrder, paymentMethod } = prepared;
+      const { draftOrder, paymentMethod, userId, sessionId, cart, validatedItems } = prepared;
 
       const amountInSubunits = toSubunits(paymentMethod.prepaidAmount);
       const razorpayResponse = await fetch("https://api.razorpay.com/v1/orders", {
@@ -1399,6 +2255,71 @@ export default async function checkoutRoutes(fastify) {
       });
 
       const razorpayOrder = await razorpayResponse.json();
+      if (!razorpayResponse.ok || !razorpayOrder?.id) {
+        console.error("Razorpay order creation failed:", razorpayOrder);
+        return reply.status(502).send({ error: razorpayOrder?.error?.description || "Failed to initialize Razorpay order" });
+      }
+
+      // Persist pending Razorpay session & start background watcher so the order completes
+      // in Shopify immediately once paid, even if the customer closes the app before /verify-payment.
+      await prisma.setting.upsert({
+        where: { key: RAZORPAY_KEY_PREFIX + razorpayOrder.id },
+        update: {
+          value: {
+            status: "PENDING",
+            razorpayOrderId: razorpayOrder.id,
+            draftId: draftOrder.id,
+            userId: userId || null,
+            sessionId: sessionId || null,
+            amountInPaise: amountInSubunits,
+            paymentMethod,
+            cartSnapshot: {
+              items: validatedItems || cart?.items || [],
+              userId: userId || null,
+              sessionId: sessionId || null,
+            },
+            body: {
+              customer: body?.customer || null,
+              shippingAddress: body?.shippingAddress || null,
+              billingAddress: body?.billingAddress || null,
+              appliedCoupon: body?.appliedCoupon || null,
+              nectorPoints: body?.nectorPoints || null,
+              orderSource: body?.orderSource || body?.order_source || null,
+              order_source: body?.order_source || body?.orderSource || null,
+            },
+            createdAt: new Date().toISOString(),
+          },
+        },
+        create: {
+          key: RAZORPAY_KEY_PREFIX + razorpayOrder.id,
+          value: {
+            status: "PENDING",
+            razorpayOrderId: razorpayOrder.id,
+            draftId: draftOrder.id,
+            userId: userId || null,
+            sessionId: sessionId || null,
+            amountInPaise: amountInSubunits,
+            paymentMethod,
+            cartSnapshot: {
+              items: validatedItems || cart?.items || [],
+              userId: userId || null,
+              sessionId: sessionId || null,
+            },
+            body: {
+              customer: body?.customer || null,
+              shippingAddress: body?.shippingAddress || null,
+              billingAddress: body?.billingAddress || null,
+              appliedCoupon: body?.appliedCoupon || null,
+              nectorPoints: body?.nectorPoints || null,
+              orderSource: body?.orderSource || body?.order_source || null,
+              order_source: body?.order_source || body?.orderSource || null,
+            },
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+
+      scheduleOrderBackgroundReconciliation("razorpay", razorpayOrder.id);
 
       return reply.send({
         key: keyId,
@@ -1426,10 +2347,6 @@ export default async function checkoutRoutes(fastify) {
       const razorpayPaymentId = String(body?.razorpayPaymentId || "").trim();
       const razorpaySignature = String(body?.razorpaySignature || "").trim();
       const draftId = body?.draftId;
-      const nectorPoints = body?.nectorPoints;
-      const paymentMethod = body?.paymentMethod?.type === "partial_cod"
-        ? body.paymentMethod
-        : { type: "razorpay" };
 
       console.log("COMPLETE ORDER REQUEST:", { userId, sessionId, razorpayOrderId, razorpayPaymentId, draftId });
 
@@ -1441,95 +2358,15 @@ export default async function checkoutRoutes(fastify) {
         return reply.status(400).send({ error: "Payment details are incomplete" });
       }
 
-      const secret = process.env.RAZORPAY_KEY_SECRET || "";
-      if (!verifyRazorpaySignature({ razorpayOrderId, razorpayPaymentId, razorpaySignature, secret })) {
-        console.error("Razorpay signature verification failed");
-        return reply.status(400).send({ error: "Invalid payment signature" });
-      }
-
-      // SECURITY: 1. Prevent Replay Attacks (duplicate submission of the same payment ID)
-      const existingPayment = await prisma.shopifyOrderPayment.findFirst({
-        where: { razorpayPaymentId }
-      });
-      if (existingPayment) {
-        console.warn("Payment replay attempt blocked for payment ID:", razorpayPaymentId);
-        return reply.status(400).send({ error: "Payment has already been processed and verified" });
-      }
-
-      // SECURITY: 2. Query Razorpay API directly to verify actual amount captured and payment status
-      const keyId = process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "";
-      const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${razorpayPaymentId}`, {
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString("base64")}`,
-        },
-      });
-
-      if (!rzpRes.ok) {
-        console.error("Failed to verify payment with Razorpay API:", razorpayPaymentId, rzpRes.status);
-        return reply.status(400).send({ error: "Unable to verify payment with gateway" });
-      }
-
-      const rzpPayment = await rzpRes.json();
-      if (rzpPayment.status !== "captured" && rzpPayment.status !== "authorized") {
-        console.error("Payment status not successful:", rzpPayment.status);
-        return reply.status(400).send({ error: `Payment is not successful (status: ${rzpPayment.status})` });
-      }
-
-      if (rzpPayment.order_id !== razorpayOrderId) {
-        console.error("Razorpay order ID mismatch:", { received: rzpPayment.order_id, expected: razorpayOrderId });
-        return reply.status(400).send({ error: "Payment order mismatch" });
-      }
-
-      // SECURITY: 3. Fetch Shopify Draft Order to verify OPEN status and amount match
-      const liveDraftData = await shopifyAdminFetch(`
-        query getDraftOrder($id: ID!) {
-          draftOrder(id: $id) {
-            id
-            status
-            totalPrice
-          }
-        }
-      `, { id: draftId });
-
-      const liveDraft = liveDraftData?.draftOrder;
-      if (!liveDraft) {
-        return reply.status(404).send({ error: "Draft order not found" });
-      }
-
-      if (liveDraft.status !== "OPEN") {
-        return reply.status(400).send({ error: "Draft order is already completed or closed" });
-      }
-
-      const verifiedPaymentMethod = buildPaymentMethod(body, liveDraft.totalPrice);
-      const expectedAmountInSubunits = toSubunits(verifiedPaymentMethod.prepaidAmount);
-
-      // SECURITY: 4. Prevent ₹0 / ₹1 tampering: ensure actual paid amount matches or exceeds expected total
-      if (Number(rzpPayment.amount) < expectedAmountInSubunits) {
-        console.error("PAYMENT AMOUNT TAMPERING DETECTED:", {
-          paidAmountPaise: rzpPayment.amount,
-          expectedAmountPaise: expectedAmountInSubunits,
-          razorpayPaymentId,
-          draftId
-        });
-        return reply.status(400).send({
-          error: "Payment amount does not match order total",
-          expected: expectedAmountInSubunits / 100,
-          paid: rzpPayment.amount / 100
-        });
-      }
-
-      const result = await finalizePaidOrder({
-        request,
-        body,
-        userId,
-        sessionId,
-        draftId,
-        paymentMethod: verifiedPaymentMethod,
-        nectorPoints,
-        razorpayOrderId,
+      const result = await reconcileRazorpayOrder(razorpayOrderId, {
         razorpayPaymentId,
         razorpaySignature,
-        gatewayName: "Razorpay",
+        draftId,
+        userId,
+        sessionId,
+        body,
+        request,
+        requireSignature: true,
       });
       return reply.status(result.status).send(result.body);
     } catch (error) {
@@ -1538,6 +2375,74 @@ export default async function checkoutRoutes(fastify) {
         error: "Failed to complete order",
         details: error.message
       });
+    }
+  });
+
+  // POST /api/checkout/razorpay/check-order — { razorpayOrderId, userId, sessionId }.
+  // Allows the app to poll or check a pending Razorpay order when returning from a UPI app
+  // or before discarding a dismissed modal.
+  fastify.post("/razorpay/check-order", async (request, reply) => {
+    try {
+      const razorpayOrderId = String(request.body?.razorpayOrderId || "").trim();
+      if (!/^order_[A-Za-z0-9]+$/.test(razorpayOrderId)) {
+        return reply.status(400).send({ error: "Invalid Razorpay order ID" });
+      }
+      const key = RAZORPAY_KEY_PREFIX + razorpayOrderId;
+      const row = await prisma.setting.findUnique({ where: { key } });
+      if (!row?.value) {
+        return reply.status(404).send({ error: "Order not found" });
+      }
+      const record = row.value;
+      const callerUserId = normalizeUserId(request.body?.userId);
+      const callerSessionId = request.body?.sessionId || null;
+      const ownsRecord =
+        (record.userId && callerUserId && String(record.userId) === String(callerUserId)) ||
+        (record.sessionId && callerSessionId && String(record.sessionId) === String(callerSessionId));
+      if (!ownsRecord) {
+        return reply.status(403).send({ error: "Not allowed" });
+      }
+
+      const result = await reconcileRazorpayOrder(razorpayOrderId, {
+        userId: callerUserId,
+        sessionId: callerSessionId,
+        request,
+      });
+      return reply.status(result.status).send(result.body);
+    } catch (error) {
+      console.error("[Razorpay Check Order Error]:", error);
+      return reply.status(502).send({ success: false, state: "PENDING", error: "Could not check payment status" });
+    }
+  });
+
+  // POST /api/checkout/razorpay/webhook — Razorpay server-to-server webhook handler.
+  fastify.post("/razorpay/webhook", async (request, reply) => {
+    try {
+      const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+      const signature = String(request.headers["x-razorpay-signature"] || "").trim();
+      if (webhookSecret && signature && request.rawBody) {
+        const expected = crypto.createHmac("sha256", webhookSecret).update(request.rawBody).digest("hex");
+        if (expected !== signature) {
+          console.warn("[Razorpay Webhook] Invalid signature");
+          return reply.status(400).send({ error: "Invalid webhook signature" });
+        }
+      }
+
+      const payload = request.body || {};
+      const paymentEntity = payload?.payload?.payment?.entity || {};
+      const orderEntity = payload?.payload?.order?.entity || {};
+      const razorpayOrderId = String(paymentEntity?.order_id || orderEntity?.id || "").trim();
+      const razorpayPaymentId = String(paymentEntity?.id || "").trim();
+
+      if (razorpayOrderId && /^order_[A-Za-z0-9]+$/.test(razorpayOrderId)) {
+        await reconcileRazorpayOrder(razorpayOrderId, {
+          razorpayPaymentId,
+          request,
+        });
+      }
+      return reply.status(200).send({ status: "ok" });
+    } catch (error) {
+      console.error("[Razorpay Webhook Error]:", error);
+      return reply.status(200).send({ status: "ok" });
     }
   });
 
@@ -1559,7 +2464,7 @@ export default async function checkoutRoutes(fastify) {
       if (prepared.error) {
         return reply.status(prepared.error.status).send(prepared.error.body);
       }
-      const { draftOrder, paymentMethod, customerPhone, userId, sessionId } = prepared;
+      const { draftOrder, paymentMethod, customerPhone, userId, sessionId, cart, validatedItems } = prepared;
       const isPartialCod = paymentMethod.type === "partial_cod";
 
       if (!isPartialCod && Number(paymentMethod.prepaidAmount) > PHONEPE_UPI_MAX_AMOUNT) {
@@ -1619,6 +2524,11 @@ export default async function checkoutRoutes(fastify) {
             sessionId: sessionId || null,
             amountInPaise,
             paymentMethod,
+            cartSnapshot: {
+              items: validatedItems || cart?.items || [],
+              userId: userId || null,
+              sessionId: sessionId || null,
+            },
             body: {
               customer: body.customer || null,
               shippingAddress: body.shippingAddress || null,
@@ -1632,6 +2542,8 @@ export default async function checkoutRoutes(fastify) {
           },
         },
       });
+
+      scheduleOrderBackgroundReconciliation("phonepe", merchantOrderId);
 
       return reply.send({
         mode: isSdkMode ? "sdk" : "web",
@@ -1666,7 +2578,7 @@ export default async function checkoutRoutes(fastify) {
       if (!row?.value) {
         return reply.status(404).send({ error: "Payment not found" });
       }
-      let record = row.value;
+      const record = row.value;
 
       // Only the shopper who started the payment can check it.
       const callerUserId = normalizeUserId(request.body?.userId);
@@ -1678,138 +2590,7 @@ export default async function checkoutRoutes(fastify) {
         return reply.status(403).send({ error: "Not allowed" });
       }
 
-      if (record.status === "PROCESSING") {
-        const age = Date.now() - new Date(record.processingAt || 0).getTime();
-        if (age > PHONEPE_STALE_PROCESSING_MS) {
-          record = { ...record, status: "ERROR", error: "Order finalization timed out" };
-          await savePhonePeRecord(key, record);
-        } else {
-          record = (await waitForPhonePeFinalization(key)) || record;
-        }
-      }
-      if (record.status !== "PENDING") {
-        const res = phonePeRecordResponse(record);
-        return reply.status(res.status).send(res.body);
-      }
-
-      const phonePeStatus = await getPhonePeOrderStatus(merchantOrderId);
-      const state = phonePeStatus?.state;
-
-      if (state === "FAILED") {
-        const failureMessage =
-          phonePeStatus?.paymentDetails?.[0]?.detailedErrorCode ||
-          phonePeStatus?.errorCode ||
-          "Payment failed or was cancelled";
-        await prisma.setting.updateMany({
-          where: { key, value: { path: ["status"], equals: "PENDING" } },
-          data: {
-            value: { ...record, status: "FAILED", failureMessage, phonepeState: state, updatedAt: new Date().toISOString() },
-          },
-        });
-        return reply.send({ success: false, state: "FAILED", message: "Payment failed or was cancelled" });
-      }
-
-      if (state !== "COMPLETED") {
-        return reply.send({ success: false, state: state || "PENDING" });
-      }
-
-      // COMPLETED: claim it so concurrent polls can't create two orders.
-      const claimed = {
-        ...record,
-        status: "PROCESSING",
-        processingAt: new Date().toISOString(),
-        phonepeState: state,
-      };
-      const claim = await prisma.setting.updateMany({
-        where: { key, value: { path: ["status"], equals: "PENDING" } },
-        data: { value: claimed },
-      });
-      if (claim.count === 0) {
-        const latest = (await waitForPhonePeFinalization(key)) || record;
-        const res = phonePeRecordResponse(latest);
-        return reply.status(res.status).send(res.body);
-      }
-      record = claimed;
-
-      const markError = async (error) => {
-        record = { ...record, status: "ERROR", error: String(error) };
-        await savePhonePeRecord(key, record);
-        console.error(`[PhonePe App Verify] ${merchantOrderId}:`, error);
-        const res = phonePeRecordResponse(record);
-        return reply.status(res.status).send(res.body);
-      };
-
-      const paymentDetails = Array.isArray(phonePeStatus.paymentDetails) ? phonePeStatus.paymentDetails : [];
-      const paidAttempt = paymentDetails.find((d) => d?.state === "COMPLETED") || paymentDetails[0] || {};
-      const transactionId = paidAttempt.transactionId || phonePeStatus.orderId || merchantOrderId;
-      const paidPaise = Number(phonePeStatus.amount ?? paidAttempt.amount ?? 0);
-
-      // Same payment already turned into an order (e.g. a lost response) → reuse it.
-      const existingPayment = await prisma.shopifyOrderPayment.findFirst({ where: { razorpayPaymentId: transactionId } });
-      if (existingPayment) {
-        record = {
-          ...record,
-          status: "COMPLETED",
-          result: {
-            transactionId,
-            shopifyOrderId: existingPayment.shopifyOrderId,
-            shopifyOrderName: existingPayment.shopifyOrderName,
-          },
-        };
-        await savePhonePeRecord(key, record);
-        const res = phonePeRecordResponse(record);
-        return reply.status(res.status).send(res.body);
-      }
-
-      const liveDraft = (await shopifyAdminFetch(`
-        query getDraftOrder($id: ID!) {
-          draftOrder(id: $id) { id status totalPrice }
-        }
-      `, { id: record.draftId }))?.draftOrder;
-
-      if (!liveDraft) return markError("Draft order not found");
-      if (liveDraft.status !== "OPEN") return markError(`Draft order is ${liveDraft.status}`);
-
-      const expectedPaise = toSubunits(
-        buildPaymentMethod({ paymentMethod: { type: record.paymentMethod?.type } }, liveDraft.totalPrice).prepaidAmount
-      );
-      if (paidPaise < expectedPaise) {
-        return markError(`Amount mismatch: paid ${paidPaise} paise, expected ${expectedPaise} paise`);
-      }
-
-      let result;
-      try {
-        result = await finalizePaidOrder({
-          request,
-          body: record.body || {},
-          userId: record.userId,
-          sessionId: record.sessionId,
-          draftId: record.draftId,
-          paymentMethod: record.paymentMethod,
-          nectorPoints: record.body?.nectorPoints || null,
-          razorpayOrderId: merchantOrderId,
-          razorpayPaymentId: transactionId,
-          gatewayName: "PhonePe",
-        });
-      } catch (finalizeError) {
-        return markError(finalizeError?.message || finalizeError);
-      }
-
-      if (result.status !== 200 || !result.body?.success) {
-        return markError(result.body?.error || `Finalize failed (${result.status})`);
-      }
-
-      record = {
-        ...record,
-        status: "COMPLETED",
-        result: {
-          transactionId,
-          shopifyOrderId: result.body.shopifyOrderId || null,
-          shopifyOrderName: result.body.shopifyOrderName || null,
-        },
-      };
-      await savePhonePeRecord(key, record);
-      const res = phonePeRecordResponse(record);
+      const res = await reconcilePhonePeOrder(merchantOrderId, request);
       return reply.status(res.status).send(res.body);
     } catch (error) {
       console.error("[PhonePe App Verify Error]:", error);
@@ -1818,14 +2599,61 @@ export default async function checkoutRoutes(fastify) {
     }
   });
 
-  // GET /api/checkout/phonepe/return — PhonePe's redirectUrl. The app intercepts this URL
-  // inside its WebView; this page is only a fallback if it is ever rendered.
-  fastify.get("/phonepe/return", async (_request, reply) => {
+  // GET & POST /api/checkout/phonepe/return — PhonePe's redirectUrl.
+  // Immediately triggers server-side verification & finalization on redirect so the order
+  // completes in Shopify even if the app WebView closes or loses connection.
+  const handlePhonePeReturn = async (request, reply) => {
+    const merchantOrderId = String(
+      request.query?.merchantOrderId || request.body?.merchantOrderId || ""
+    ).trim();
+    if (/^LCRAPP_[A-Za-z0-9_]+$/.test(merchantOrderId)) {
+      reconcilePhonePeOrder(merchantOrderId, request).catch((err) => {
+        console.warn("[PhonePe Return Reconcile] Error:", err?.message || err);
+      });
+    }
     reply.header("Content-Type", "text/html; charset=utf-8");
     return reply.send(
       '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lucira</title></head>' +
         '<body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,Roboto,sans-serif;color:#270F05;background:#F8F8F8">' +
         '<p style="padding:24px;text-align:center">Payment processed. Returning to the Lucira app…</p></body></html>'
     );
+  };
+  fastify.get("/phonepe/return", handlePhonePeReturn);
+  fastify.post("/phonepe/return", handlePhonePeReturn);
+
+  // POST /api/checkout/phonepe/webhook — PhonePe server-to-server webhook.
+  fastify.post("/phonepe/webhook", async (request, reply) => {
+    try {
+      const body = request.body || {};
+      let merchantOrderId = String(
+        body?.payload?.merchantOrderId ||
+          body?.data?.merchantOrderId ||
+          body?.merchantOrderId ||
+          ""
+      ).trim();
+
+      if (!merchantOrderId && typeof body?.response === "string") {
+        try {
+          const decoded = JSON.parse(Buffer.from(body.response, "base64").toString("utf8"));
+          merchantOrderId = String(
+            decoded?.data?.merchantOrderId ||
+              decoded?.payload?.merchantOrderId ||
+              decoded?.merchantOrderId ||
+              decoded?.data?.merchantTransactionId ||
+              ""
+          ).trim();
+        } catch (_e) {
+          // ignore malformed base64
+        }
+      }
+
+      if (/^LCRAPP_[A-Za-z0-9_]+$/.test(merchantOrderId)) {
+        await reconcilePhonePeOrder(merchantOrderId, request);
+      }
+      return reply.status(200).send({ success: true });
+    } catch (err) {
+      console.error("[PhonePe App Webhook Error]:", err);
+      return reply.status(200).send({ success: false });
+    }
   });
 }
