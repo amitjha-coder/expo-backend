@@ -158,4 +158,18 @@ export default async function settingsRoutes(fastify, options) {
 
     return reply.send({ enabled: false, threshold: 20000 });
   });
+
+  // GET /api/settings/webengage-config
+  // Public client-side WebEngage license code & region sourced strictly from backend .env.
+  fastify.get('/webengage-config', async (_request, reply) => {
+    const licenseCode = String(
+      process.env.WEBENGAGE_LICENSE_CODE ||
+        process.env.WEBENGAGE_LICENCE_CODE ||
+        ""
+    ).trim();
+    const env = String(process.env.WEBENGAGE_ENV || "us")
+      .trim()
+      .toLowerCase();
+    return reply.send({ licenseCode, env });
+  });
 }
