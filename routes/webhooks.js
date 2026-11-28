@@ -371,11 +371,17 @@ async function processWithRetry(topic, shopifyId, payload = null, maxImmediateRe
         }
         
         // Push to Meilisearch if visible, otherwise remove
-        if (product && product.isVisible) {
-          const doc = mapProductForSearch(product);
-          await meiliClient.index('products').updateDocuments([doc], { primaryKey: 'id' });
-        } else if (product && !product.isVisible) {
-          await meiliClient.index('products').deleteDocument(product.id);
+        try {
+          const productId = product.id || product.shopifyId?.split("/").pop();
+          if (product && product.isVisible) {
+            const doc = mapProductForSearch(product);
+            await meiliClient.index('products').updateDocuments([doc], { primaryKey: 'id' });
+          } else if (product && !product.isVisible && productId) {
+            await meiliClient.index('products').deleteDocument(productId);
+          }
+        } catch (meiliErr) {
+          console.warn(`[Webhook] Meilisearch product index update skipped/failed for ${shopifyId}: ${meiliErr.message}. Database sync succeeded.`);
+          meiliSyncPending = true; // Mark pending so background bulk sync catches up when Meilisearch is ready
         }
         
         console.log(`[Webhook] Synced product ${shopifyId} successfully via webhook.`);
@@ -408,14 +414,19 @@ async function processWithRetry(topic, shopifyId, payload = null, maxImmediateRe
         }
         
         // Push to Meilisearch
-        const meiliDoc = {
-          id: collection.id.split("/").pop(),
-          shopifyId: collection.id,
-          handle: collection.handle,
-          title: collection.title,
-          description: [collection.descriptionHtml, collection.description].filter(Boolean).join(" "),
-        };
-        await meiliClient.index('collections').updateDocuments([meiliDoc], { primaryKey: 'id' });
+        try {
+          const meiliDoc = {
+            id: collection.id.split("/").pop(),
+            shopifyId: collection.id,
+            handle: collection.handle,
+            title: collection.title,
+            description: [collection.descriptionHtml, collection.description].filter(Boolean).join(" "),
+          };
+          await meiliClient.index('collections').updateDocuments([meiliDoc], { primaryKey: 'id' });
+        } catch (meiliErr) {
+          console.warn(`[Webhook] Meilisearch collection index update skipped/failed for ${shopifyId}: ${meiliErr.message}. Database sync succeeded.`);
+          meiliSyncPending = true;
+        }
         
         console.log(`[Webhook] Synced collection ${shopifyId} successfully via webhook.`);
       } else if (topic === 'customers/delete') {
@@ -453,7 +464,7 @@ async function processWithRetry(topic, shopifyId, payload = null, maxImmediateRe
       return true;
     } catch (error) {
       attempt++;
-      console.error(`[Webhook] Attempt ${attempt} failed for ${shopifyId} (${topic}):`, error.message);
+      console.error(`[Webhook] Attempt ${attempt} failed for ${shopifyId} (${topic}):`, error.message, error.stack || '');
       
       if (attempt >= maxImmediateRetries) {
         const currentAttempts = (retryAttemptsMap.get(shopifyId) || 0) + 1;

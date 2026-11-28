@@ -1721,7 +1721,7 @@ export default async function customerRoutes(fastify) {
     try {
       const { EntityId, partyId, phone, mobile } = request.body || {};
       const targetPartyNum = partyId ? Number(partyId) : null;
-      const validPartyId = targetPartyNum && !isNaN(targetPartyNum) && Number.isInteger(targetPartyNum) ? targetPartyNum : null;
+      const validPartyId = targetPartyNum && !isNaN(targetPartyNum) && Number.isInteger(targetPartyNum) && targetPartyNum > 0 && targetPartyNum <= 2147483647 ? targetPartyNum : null;
 
       const cleanPhone = (phone || mobile) ? String(phone || mobile).replace(/\D/g, "").slice(-10) : null;
 
@@ -1957,7 +1957,7 @@ export default async function customerRoutes(fastify) {
         customerOrConditions.push({ email: { contains: searchText, mode: "insensitive" } });
         customerOrConditions.push({ phone: { contains: searchText, mode: "insensitive" } });
         const numId = parseInt(searchText, 10);
-        if (!isNaN(numId)) {
+        if (!isNaN(numId) && numId > 0 && numId <= 2147483647) {
           customerOrConditions.push({ partyId: numId });
         }
       }
@@ -1965,7 +1965,7 @@ export default async function customerRoutes(fastify) {
         customerOrConditions.push({ shopifyId: String(customerId) });
         customerOrConditions.push({ id: String(customerId) });
         const numCid = parseInt(customerId, 10);
-        if (!isNaN(numCid)) {
+        if (!isNaN(numCid) && numCid > 0 && numCid <= 2147483647) {
           customerOrConditions.push({ partyId: numCid });
         }
       }
@@ -3007,13 +3007,20 @@ export default async function customerRoutes(fastify) {
   // ── Shopify Profile Data + Completion Score ── //
   fastify.post("/customer-oneview/shopify-profile", async (request, reply) => {
     try {
-      const { shopifyCustomerId, email, phone } = request.body;
+      const { shopifyCustomerId, email, phone } = request.body || {};
 
-      // Build the Shopify GID from numeric or GID format
+      // Build the Shopify GID only if it's a valid numeric Shopify ID or valid GID
       let gid = null;
       if (shopifyCustomerId) {
         const raw = String(shopifyCustomerId).trim();
-        gid = raw.startsWith("gid://") ? raw : `gid://shopify/Customer/${raw}`;
+        if (raw.startsWith("gid://shopify/Customer/")) {
+          const numPart = raw.replace("gid://shopify/Customer/", "");
+          if (/^\d+$/.test(numPart)) {
+            gid = raw;
+          }
+        } else if (/^\d+$/.test(raw)) {
+          gid = `gid://shopify/Customer/${raw}`;
+        }
       }
 
       const CUSTOMER_QUERY = `
@@ -3058,23 +3065,35 @@ export default async function customerRoutes(fastify) {
 
       let customerData = null;
 
-      // If we have a GID, fetch directly
+      // If we have a valid numeric GID, fetch directly
       if (gid) {
-        const data = await shopifyAdminFetch(
-          `query GetCustomer($id: ID!) { customer(id: $id) { ${CUSTOMER_QUERY} } }`,
-          { id: gid }
-        );
-        customerData = data?.customer || null;
+        try {
+          const data = await shopifyAdminFetch(
+            `query GetCustomer($id: ID!) { customer(id: $id) { ${CUSTOMER_QUERY} } }`,
+            { id: gid }
+          );
+          customerData = data?.customer || null;
+        } catch (fetchErr) {
+          fastify.log.warn(`[shopify-profile] Direct fetch failed for ${gid}: ${fetchErr.message}. Attempting email/phone fallback...`);
+        }
       }
 
       // Fallback: lookup by email or phone
       if (!customerData && (email || phone)) {
-        const searchQuery = email ? `email:${email.trim()}` : `phone:${phone.trim()}`;
-        const data = await shopifyAdminFetch(
-          `query LookupCustomer($q: String!) { customers(first: 1, query: $q) { edges { node { ${CUSTOMER_QUERY} } } } }`,
-          { q: searchQuery }
-        );
-        customerData = data?.customers?.edges?.[0]?.node || null;
+        try {
+          const cleanEmail = (email && !isPlaceholderEmail(email)) ? email.trim() : null;
+          const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : null;
+          if (cleanEmail || cleanPhone) {
+            const searchQuery = cleanEmail ? `email:${cleanEmail}` : `phone:*${cleanPhone}`;
+            const data = await shopifyAdminFetch(
+              `query LookupCustomer($q: String!) { customers(first: 1, query: $q) { edges { node { ${CUSTOMER_QUERY} } } } }`,
+              { q: searchQuery }
+            );
+            customerData = data?.customers?.edges?.[0]?.node || null;
+          }
+        } catch (searchErr) {
+          fastify.log.warn(`[shopify-profile] Search fallback failed: ${searchErr.message}`);
+        }
       }
 
       if (!customerData) {
@@ -3169,7 +3188,17 @@ export default async function customerRoutes(fastify) {
       if (!shopifyCustomerId) return reply.code(400).send({ success: false, error: "shopifyCustomerId is required" });
 
       const raw = String(shopifyCustomerId).trim();
-      const gid = raw.startsWith("gid://") ? raw : `gid://shopify/Customer/${raw}`;
+      let gid = null;
+      if (raw.startsWith("gid://shopify/Customer/")) {
+        const numPart = raw.replace("gid://shopify/Customer/", "");
+        if (/^\d+$/.test(numPart)) gid = raw;
+      } else if (/^\d+$/.test(raw)) {
+        gid = `gid://shopify/Customer/${raw}`;
+      }
+
+      if (!gid) {
+        return reply.code(400).send({ success: false, error: "Customer does not have a valid Shopify account (POS only)" });
+      }
 
       fastify.log.info(`[shopify-update] Updating customer ${gid}`);
 
