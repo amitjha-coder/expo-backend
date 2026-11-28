@@ -1,14 +1,21 @@
 import { prisma } from '../utils/prisma.js';
 import crypto from 'crypto';
 import { shopifyAdminFetch } from '../utils/shopify.js';
+import { isWebsiteCartSnapshotStale } from '../utils/websiteCartMirror.js';
 
 export default async function internalSyncRoutes(fastify, options) {
   
   // 1. Sync Cart
   fastify.post('/cart', async (request, reply) => {
     try {
-      const { id, userId, sessionId, context, source = 'website', items, totalAmount, totalQuantity, metadata } = request.body;
-      
+      const { id, userId, sessionId, context, source = 'website', items, totalAmount, totalQuantity, metadata, cartUpdatedAt } = request.body;
+
+      // An out-of-date website snapshot would undo a newer app change (e.g. re-add a line
+      // the shopper just removed in the app), so it is acknowledged but not applied.
+      if (userId && cartUpdatedAt && await isWebsiteCartSnapshotStale({ userId, cartUpdatedAt })) {
+        return reply.send({ success: true, skipped: 'stale' });
+      }
+
       const payload = {
         userId,
         sessionId,
