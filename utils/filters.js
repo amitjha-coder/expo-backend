@@ -83,6 +83,43 @@ let allProductsCache = [];
 let isCacheLoaded = false;
 let cachePromise = null;
 
+// Price filter buckets shown in the filter list. "Over 100K" has no upper limit.
+const PRICE_BUCKET_RANGES = {
+  "Under 15K": { min: 0, max: 15000 },
+  "15K - 30K": { min: 15000, max: 30000 },
+  "30K - 50K": { min: 30000, max: 50000 },
+  "50K - 100K": { min: 50000, max: 100000 },
+  "Over 100K": { min: 100000, max: Infinity },
+};
+
+// One price value -> { min, max }, or null if it is not a usable range.
+// Accepts { min, max } (a missing/null max means no upper limit: Infinity is sent
+// back as null in JSON), "10000-20000" text, or a bucket label like "Under 15K".
+function toPriceRange(val) {
+  if (val == null) return null;
+  if (typeof val === 'object') {
+    if (val.min == null && val.max == null) return null;
+    const min = val.min == null || val.min === '' ? 0 : Number(val.min);
+    const max = val.max == null || val.max === '' ? Infinity : Number(val.max);
+    return Number.isNaN(min) || Number.isNaN(max) ? null : { min, max };
+  }
+  const text = String(val).trim();
+  if (PRICE_BUCKET_RANGES[text]) return { ...PRICE_BUCKET_RANGES[text] };
+  const m = text.replace(/[₹,\s]/g, '').match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/);
+  return m ? { min: Number(m[1]), max: Number(m[2]) } : null;
+}
+
+// One selected price option (any shape a client sends) -> { min, max } or null.
+function priceOptionRange(opt) {
+  if (opt == null) return null;
+  if (typeof opt !== 'object') return toPriceRange(opt);
+  for (const candidate of [opt.input?.price, opt, opt.value, opt.label]) {
+    const range = toPriceRange(candidate);
+    if (range) return range;
+  }
+  return null;
+}
+
 export function normalizeMobileFilters(filtersObj) {
   const normalized = {};
   if (!filtersObj) return normalized;
@@ -111,12 +148,20 @@ export function normalizeMobileFilters(filtersObj) {
 
     if (!mappedEntry) return;
 
+    // Price: keep only real { min, max } ranges; options without one are ignored
+    // (they used to become undefined and crash the price check on range.min).
+    if (apiKey === 'price') {
+        const ranges = options.map(priceOptionRange).filter(Boolean);
+        if (ranges.length) normalized[apiKey] = ranges;
+        return;
+    }
+
     normalized[apiKey] = options.flatMap(opt => {
-        if (opt.input) {
+        if (opt?.input) {
             let val = opt.input[apiKey] || opt.input[mappedEntry.key] || opt.label;
             return Array.isArray(val) ? val : [val];
         }
-        return [opt.label];
+        return [opt?.label];
     });
   });
 
@@ -260,7 +305,7 @@ export function filterProducts(products, normalizedFilters) {
          keep = false;
       } else {
          const matchesPrice = normalizedFilters["price"].some(range => {
-            return pPrice >= range.min && pPrice < range.max;
+            return range && pPrice >= range.min && pPrice < range.max;
          });
          if (!matchesPrice) keep = false;
       }
@@ -479,7 +524,7 @@ export async function calculateFilters(handle, q, normalizedFilters, preFiltered
            keep = false;
         } else {
            const matchesPrice = normalizedFilters["price"].some(range => {
-              return pPrice >= range.min && pPrice < range.max;
+              return range && pPrice >= range.min && pPrice < range.max;
            });
            if (!matchesPrice) keep = false;
         }
@@ -639,13 +684,9 @@ export async function calculateFilters(handle, q, normalizedFilters, preFiltered
     }
 
     // Add Price Ranges
-    const priceBuckets = {
-      "Under 15K": { min: 0, max: 15000, count: 0 },
-      "15K - 30K": { min: 15000, max: 30000, count: 0 },
-      "30K - 50K": { min: 30000, max: 50000, count: 0 },
-      "50K - 100K": { min: 50000, max: 100000, count: 0 },
-      "Over 100K": { min: 100000, max: Infinity, count: 0 },
-    };
+    const priceBuckets = Object.fromEntries(
+      Object.entries(PRICE_BUCKET_RANGES).map(([label, range]) => [label, { ...range, count: 0 }])
+    );
 
     for (const p of initialFiltered) {
       if (!checkProductFilter(p, "price")) continue;
