@@ -44,7 +44,7 @@ async function getWebsiteDb() {
   }
 }
 
-function numericCustomerId(userId) {
+export function numericCustomerId(userId) {
   return String(userId || "").trim().replace("gid://shopify/Customer/", "");
 }
 
@@ -71,7 +71,7 @@ export function variantKey(id) {
  * held or already had listed, minus what the app cart holds now. A variant the app adds
  * again leaves the list. Newest entries are kept when the list is capped.
  */
-export function computeAppRemovedVariantIds(existingDocs = [], nextItems = []) {
+export function computeAppRemovedVariantIds(existingDocs = [], nextItems = [], extraRemovedVariantIds = []) {
   const nextKeys = new Set((nextItems || []).map((item) => variantKey(item?.variantId)).filter(Boolean));
   const candidates = new Set();
   for (const doc of existingDocs || []) {
@@ -89,12 +89,19 @@ export function computeAppRemovedVariantIds(existingDocs = [], nextItems = []) {
       }
     }
   }
+  for (const id of extraRemovedVariantIds || []) {
+    const key = variantKey(id);
+    if (key) {
+      candidates.delete(key);
+      candidates.add(key);
+    }
+  }
   return [...candidates].filter((key) => !nextKeys.has(key)).slice(-MAX_APP_REMOVED);
 }
 
 const queues = new Map();
 
-async function writeWebsiteCart(userId, items) {
+async function writeWebsiteCart(userId, items, extraRemovedVariantIds = []) {
   const db = await getWebsiteDb();
   if (!db) return;
   const collection = db.collection("carts");
@@ -111,7 +118,7 @@ async function writeWebsiteCart(userId, items) {
   const existingDocs = await collection
     .find(query, { projection: { items: 1, appRemovedVariantIds: 1 } })
     .toArray();
-  const appRemovedVariantIds = computeAppRemovedVariantIds(existingDocs, cleanItems);
+  const appRemovedVariantIds = computeAppRemovedVariantIds(existingDocs, cleanItems, extraRemovedVariantIds);
 
   const result = await collection.updateMany(query, {
     $set: {
@@ -129,7 +136,7 @@ async function writeWebsiteCart(userId, items) {
     await collection.updateOne(
       { userId: numericCustomerId(userId), context: "storefront" },
       {
-        $set: { items: cleanItems, totalAmount, totalQuantity, updatedAt: now, lastSyncedFrom: "app" },
+        $set: { items: cleanItems, totalAmount, totalQuantity, appRemovedVariantIds, updatedAt: now, lastSyncedFrom: "app" },
         $setOnInsert: { createdAt: now },
       },
       { upsert: true }
@@ -138,10 +145,10 @@ async function writeWebsiteCart(userId, items) {
 }
 
 /**
- * Mirror the app's current cart for `userId` into the website cart. Fire-and-forget.
- * @param {{ userId?: string|null, items?: any[], context?: string }} params
+ * Mirror the app's current cart for `userId` into the website cart.
+ * @param {{ userId?: string|null, items?: any[], context?: string, extraRemovedVariantIds?: string[] }} params
  */
-export function mirrorCartToWebsite({ userId, items, context = "storefront" } = {}) {
+export function mirrorCartToWebsite({ userId, items, context = "storefront", extraRemovedVariantIds = [] } = {}) {
   if (!userId || !numericCustomerId(userId)) return Promise.resolve();
   if (!WEBSITE_CONTEXTS.includes(context)) return Promise.resolve();
 
@@ -149,13 +156,58 @@ export function mirrorCartToWebsite({ userId, items, context = "storefront" } = 
   const previous = queues.get(key) || Promise.resolve();
   const next = previous
     .catch(() => {})
-    .then(() => writeWebsiteCart(userId, items))
+    .then(() => writeWebsiteCart(userId, items, extraRemovedVariantIds))
     .catch((err) => console.warn(`[Website Cart Mirror] ${key}:`, err?.message || err))
     .finally(() => {
       if (queues.get(key) === next) queues.delete(key);
     });
   queues.set(key, next);
   return next;
+}
+
+/**
+ * Wait briefly for an app→website mirror write so healthy MongoDB updates settle
+ * before the HTTP response returns without blocking the app if MongoDB is slow.
+ */
+export async function waitForMirror(promise, timeoutMs = 1200) {
+  if (!promise) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Read the customer's latest website Mongo cart doc (waiting on any queued local
+ * mirror write first), or null when unavailable.
+ */
+export async function getWebsiteCartSnapshot(userId) {
+  try {
+    const key = numericCustomerId(userId);
+    if (!key) return null;
+
+    await (queues.get(key) || Promise.resolve()).catch(() => {});
+
+    const db = await getWebsiteDb();
+    if (!db) return null;
+    const latest = await db
+      .collection("carts")
+      .find(websiteUserQuery(userId), { projection: { items: 1, appRemovedVariantIds: 1, updatedAt: 1, lastSyncedFrom: 1 } })
+      .sort({ updatedAt: -1 })
+      .limit(1)
+      .next();
+    return latest || null;
+  } catch (err) {
+    console.warn("[Website Cart Mirror] snapshot read failed:", err?.message || err);
+    return null;
+  }
 }
 
 /**

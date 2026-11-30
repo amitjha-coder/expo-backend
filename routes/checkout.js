@@ -7,10 +7,35 @@ import { validateNectorPoints } from "../utils/nectorValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { createPhonePePayment, createPhonePeSdkOrder, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
 import { getShippingDateValue } from "../utils/dispatch.js";
-import { mirrorCartToWebsite } from "../utils/websiteCartMirror.js";
+import { mirrorCartToWebsite, waitForMirror } from "../utils/websiteCartMirror.js";
+import { recordCartCleared } from "../utils/cartSyncState.js";
 import fs from 'fs';
 
 // TRIGGER DEPLOYMENT: Push the 20% partial COD math and Custom Line Item Variant ID omission fixes.
+
+async function clearCartAfterOrder({ cartLookup, userId }) {
+  const uid = normalizeUserId(userId);
+  if (cartLookup && Object.keys(cartLookup).length > 0) {
+    const carts = await prisma.cart.findMany({ where: cartLookup });
+    const existingItems = [];
+    for (const row of carts) {
+      const parsed = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+      if (Array.isArray(parsed)) existingItems.push(...parsed);
+    }
+    if (carts.length > 0) {
+      await prisma.cart.updateMany({
+        where: { id: { in: carts.map((c) => c.id) } },
+        data: { items: [], totalQuantity: 0, totalAmount: 0, updatedAt: new Date() },
+      });
+    }
+    if (uid) {
+      await recordCartCleared({ userId: uid, items: existingItems });
+    }
+  } else if (uid) {
+    await recordCartCleared({ userId: uid });
+  }
+  await waitForMirror(mirrorCartToWebsite({ userId: uid, items: [] }));
+}
 
 function toSubunits(amount) {
   const numericAmount = Number(amount || 0);
@@ -1200,11 +1225,7 @@ async function finalizePaidOrder({
       }
     });
 
-    const targetCart = await prisma.cart.findFirst({ where: cartLookup, orderBy: { updatedAt: 'desc' } });
-    if (targetCart) {
-      await prisma.cart.update({ where: { id: targetCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
-    }
-    mirrorCartToWebsite({ userId, items: [] });
+    await clearCartAfterOrder({ cartLookup, userId });
 
     return reply_(200, {
       success: true,
@@ -1293,11 +1314,7 @@ async function finalizePaidOrder({
   
   if (payload?.userErrors?.some(e => e.message.toLowerCase().includes("already completed") || e.message.toLowerCase().includes("not open"))) {
     console.log("Draft order already completed or not open:", draftId);
-    const existingCart = await prisma.cart.findFirst({ where: cartLookup, orderBy: { updatedAt: 'desc' } });
-    if (existingCart) {
-      await prisma.cart.update({ where: { id: existingCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
-    }
-    mirrorCartToWebsite({ userId, items: [] });
+    await clearCartAfterOrder({ cartLookup, userId });
     let completedOrderId = payload?.draftOrder?.order?.id || null;
     let completedOrderName = payload?.draftOrder?.order?.name || null;
     if (!completedOrderId) {
@@ -1385,11 +1402,7 @@ async function finalizePaidOrder({
     }
   });
 
-  const targetCart = await prisma.cart.findFirst({ where: cartLookup, orderBy: { updatedAt: 'desc' } });
-  if (targetCart) {
-    await prisma.cart.update({ where: { id: targetCart.id }, data: { items: [], totalQuantity: 0, updatedAt: new Date() } });
-  }
-  mirrorCartToWebsite({ userId, items: [] });
+  await clearCartAfterOrder({ cartLookup, userId });
 
   return reply_(200, {
     success: true,

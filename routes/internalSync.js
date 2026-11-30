@@ -1,41 +1,69 @@
 import { prisma } from '../utils/prisma.js';
 import crypto from 'crypto';
 import { shopifyAdminFetch } from '../utils/shopify.js';
-import { isWebsiteCartSnapshotStale } from '../utils/websiteCartMirror.js';
+import { buildCartLookup, normalizeUserId } from '../utils/cartIdentity.js';
+import { isWebsiteCartSnapshotStale, mirrorCartToWebsite } from '../utils/websiteCartMirror.js';
+import { clearRemovedVariants, reconcileWebsiteSyncItems } from '../utils/cartSyncState.js';
 
 export default async function internalSyncRoutes(fastify, options) {
   
   // 1. Sync Cart
   fastify.post('/cart', async (request, reply) => {
     try {
-      const { id, userId, sessionId, context, source = 'website', items, totalAmount, totalQuantity, metadata, cartUpdatedAt } = request.body;
+      const { id, userId, sessionId, context, source = 'website', items, metadata, cartUpdatedAt } = request.body || {};
+      const normalizedUserId = normalizeUserId(userId);
+      const normalizedSessionId = sessionId ? String(sessionId).trim() : null;
+      const targetContext = context || 'storefront';
 
       // An out-of-date website snapshot would undo a newer app change (e.g. re-add a line
       // the shopper just removed in the app), so it is acknowledged but not applied.
-      if (userId && cartUpdatedAt && await isWebsiteCartSnapshotStale({ userId, cartUpdatedAt })) {
+      if (normalizedUserId && cartUpdatedAt && await isWebsiteCartSnapshotStale({ userId: normalizedUserId, cartUpdatedAt })) {
         return reply.send({ success: true, skipped: 'stale' });
       }
 
+      // Resolve existing row(s) across both numeric and gid customer IDs so website syncs
+      // never spawn duplicate carts alongside the mobile app's cart.
+      let matchingCarts = [];
+      if (normalizedUserId) {
+        const userWhere = { ...buildCartLookup({ userId: normalizedUserId }), context: targetContext };
+        matchingCarts = await prisma.cart.findMany({ where: userWhere, orderBy: { updatedAt: 'desc' } });
+      }
+      if (matchingCarts.length === 0 && normalizedSessionId) {
+        const sessionWhere = normalizedUserId
+          ? { sessionId: normalizedSessionId, context: targetContext }
+          : { sessionId: normalizedSessionId, userId: null, context: targetContext };
+        matchingCarts = await prisma.cart.findMany({ where: sessionWhere, orderBy: { updatedAt: 'desc' } });
+      }
+      let existingCart = matchingCarts[0] || null;
+      if (!existingCart && id) {
+        existingCart = await prisma.cart.findUnique({ where: { id } });
+      }
+
+      const rawExistingItems = existingCart?.items
+        ? (typeof existingCart.items === 'string' ? JSON.parse(existingCart.items) : existingCart.items)
+        : [];
+
+      const reconciled = await reconcileWebsiteSyncItems({
+        userId: normalizedUserId,
+        incomingItems: Array.isArray(items) ? items : [],
+        existingItems: Array.isArray(rawExistingItems) ? rawExistingItems : [],
+        context: targetContext,
+      });
+
+      if (reconciled.unblockedVariantIds.length > 0 && normalizedUserId) {
+        await clearRemovedVariants({ userId: normalizedUserId, variantIds: reconciled.unblockedVariantIds });
+      }
+
       const payload = {
-        userId,
-        sessionId,
-        context: context || 'storefront',
+        userId: existingCart?.userId || normalizedUserId,
+        sessionId: normalizedSessionId ?? existingCart?.sessionId ?? null,
+        context: targetContext,
         source,
-        items: items || [],
-        totalAmount: totalAmount || 0,
-        totalQuantity: totalQuantity || 0,
+        items: reconciled.items,
+        totalAmount: reconciled.totalAmount,
+        totalQuantity: reconciled.totalQuantity,
         metadata: metadata || {}
       };
-
-      // Try to update existing or create new
-      let existingCart;
-      if (sessionId && !userId) {
-         existingCart = await prisma.cart.findFirst({ where: { sessionId, context: payload.context } });
-      } else if (userId) {
-         existingCart = await prisma.cart.findFirst({ where: { userId, context: payload.context } });
-      } else if (id) {
-         existingCart = await prisma.cart.findUnique({ where: { id } });
-      }
 
       let cart;
       if (existingCart) {
@@ -43,6 +71,10 @@ export default async function internalSyncRoutes(fastify, options) {
           where: { id: existingCart.id },
           data: payload
         });
+        if (normalizedUserId && matchingCarts.length > 1) {
+          const duplicateIds = matchingCarts.slice(1).map((c) => c.id);
+          await prisma.cart.deleteMany({ where: { id: { in: duplicateIds } } }).catch(() => {});
+        }
       } else {
         cart = await prisma.cart.create({
           data: {
@@ -51,7 +83,13 @@ export default async function internalSyncRoutes(fastify, options) {
           }
         });
       }
-      
+
+      // If the un-updated website auto-healed app-removed lines back into MongoDB, strip
+      // them back out of MongoDB too so both databases stay aligned.
+      if (reconciled.droppedAppRemoved && normalizedUserId) {
+        mirrorCartToWebsite({ userId: normalizedUserId, items: reconciled.items, context: targetContext });
+      }
+
       return reply.send({ success: true, cart });
     } catch (error) {
       fastify.log.error("Sync Cart Error:", error);

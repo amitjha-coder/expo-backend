@@ -4,7 +4,19 @@ import { shopifyAdminFetch, shopifyStorefrontFetch } from "../utils/shopify.js";
 import { validateCouponCode } from "../utils/couponValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { getShippingDateValue, parseLeadTimeDays } from "../utils/dispatch.js";
-import { mirrorCartToWebsite } from "../utils/websiteCartMirror.js";
+import { mirrorCartToWebsite, waitForMirror } from "../utils/websiteCartMirror.js";
+import {
+  clearRemovedVariants,
+  computeCartQty,
+  computeCartTotal,
+  isFreeGiftItemCheck,
+  isLineInStock,
+  normalizeVariantId,
+  recordCartCleared,
+  recordRemovedVariants,
+  syncFreeGiftQuantity,
+  syncInsuranceQuantity,
+} from "../utils/cartSyncState.js";
 
 function withCartDispatch(item = {}, inStock) {
   const resolvedInStock = Boolean(inStock);
@@ -125,32 +137,29 @@ function formatCartForFrontend(cart) {
   };
 }
 
-// Single source of truth for a cart line's stock state (matches formatCartForFrontend).
-function isLineInStock(value) {
-  return value !== false && value !== "false";
-}
-
 function stripCartItemHeavyFields(item = {}) {
   const { variantOptions, variants, images, media, ...rest } = item;
   return rest;
 }
 
 function buildCartQuery(userId, sessionId, context = 'storefront') {
+  const normalizedUserId = normalizeUserId(userId);
+  const normalizedSessionId = normalizeUserId(sessionId);
   const conditions = [];
-  if (userId) {
-    const rawId = String(userId).trim();
-    conditions.push({ userId: rawId, context });
+  if (normalizedUserId) {
+    conditions.push({ userId: normalizedUserId, context });
 
-    if (rawId.startsWith("gid://shopify/Customer/")) {
-      const numericStr = rawId.replace("gid://shopify/Customer/", "");
+    if (normalizedUserId.startsWith("gid://shopify/Customer/")) {
+      const numericStr = normalizedUserId.replace("gid://shopify/Customer/", "");
       conditions.push({ userId: numericStr, context });
     } else {
-      conditions.push({ userId: `gid://shopify/Customer/${rawId}`, context });
+      conditions.push({ userId: `gid://shopify/Customer/${normalizedUserId}`, context });
     }
   }
-  if (sessionId) {
-    conditions.push({ sessionId, context });
+  if (normalizedSessionId) {
+    conditions.push({ sessionId: normalizedSessionId, context });
   }
+  if (conditions.length === 0) return { id: "__impossible__" };
   return conditions.length === 1 ? conditions[0] : { OR: conditions };
 }
 
@@ -167,155 +176,21 @@ async function persistRepricedCart(cart) {
   });
 }
 
-function syncInsuranceQuantity(cart) {
-  if (!cart || !cart.items) return;
-  const INSURANCE_VID = "47709366026458";
-  const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
-
-  const physicalQty = cart.items.reduce((sum, item) => {
-    const isFree = item.isFreeGift === true || item.properties?._is_free_gift === 'true' || item.properties?.is_free_gift === 'true';
-    if (normalizeVid(item.variantId) === INSURANCE_VID || isFree) return sum;
-    return sum + (Number(item.quantity) || 1);
-  }, 0);
-
-  if (physicalQty === 0) {
-    cart.items = cart.items.filter(i => normalizeVid(i.variantId) !== INSURANCE_VID);
-  } else {
-    const insItem = cart.items.find(i => normalizeVid(i.variantId) === INSURANCE_VID);
-    if (insItem) {
-      insItem.quantity = physicalQty;
-    }
-  }
-}
-
-function isFreeGiftItemCheck(item) {
-  if (!item) return false;
-  if (item.isFreeGift === true) return true;
-  if (item.properties?._is_free_gift === 'true' || item.properties?.is_free_gift === 'true') return true;
-  if (Array.isArray(item.customAttributes) && item.customAttributes.some(a => (a.key === '_is_free_gift' || a.key === 'is_free_gift') && String(a.value).toLowerCase() === 'true')) return true;
-
-  const title = String(item.title || item.variantTitle || '').toLowerCase();
-  if (title.includes('gold coin') || title.includes('free gift') || title.includes('silver bracelet') || title.startsWith('free ')) {
-    return true;
-  }
-  const cleanVid = String(item.variantId || '').replace(/.*ProductVariant\//i, '').trim();
-  if (cleanVid !== '47709366026458' && Number(item.price ?? item.finalPrice ?? -1) === 0) {
-    return true;
-  }
-  return false;
-}
-
-function calculateDiamondSpend(items = []) {
-  const STONE_KEYWORDS = /(diamond|solitaire|gemstone)/i;
-  const INSURANCE_VID = "47709366026458";
-  const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
-
-  return (items || []).reduce((sum, item) => {
-    const vid = normalizeVid(item.variantId);
-    if (vid === INSURANCE_VID) return sum;
-    if (isFreeGiftItemCheck(item)) return sum;
-
-    const diamondCharges = Number(item.diamondCharges || 0);
-    const diamondTotalPcs = Number(item.diamondTotalPcs || 0);
-    const title = String(item.title || item.productTitle || '').toLowerCase();
-    const type = String(item.type || item.productType || item.category || '').toLowerCase();
-    const handle = String(item.handle || '').toLowerCase();
-
-    const isDiamond = diamondCharges > 0 ||
-      diamondTotalPcs > 0 ||
-      STONE_KEYWORDS.test(title) ||
-      STONE_KEYWORDS.test(type) ||
-      STONE_KEYWORDS.test(handle);
-
-    if (isDiamond) {
-      const price = Number(item.finalPrice || item.price || 0);
-      const qty = Number(item.quantity || 1);
-      return sum + (price * qty);
-    }
-    return sum;
-  }, 0);
-}
-
-async function syncFreeGiftQuantity(cart, passedOffer = null) {
-  if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) return;
-
-  const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim().toLowerCase();
-
-  // Find if cart currently has a free gift item
-  const giftIndex = cart.items.findIndex(item => isFreeGiftItemCheck(item));
-
-  if (giftIndex === -1) {
-    return;
-  }
-
-  const offer = passedOffer || await getFreeGiftOfferSettings().catch(() => null);
-  const isOfferActive = offer && offer.enabled !== false && offer.enabledInApp !== false;
-  const tiers = Array.isArray(offer?.tiers) ? offer.tiers : [];
-
-  const giftItem = cart.items[giftIndex];
-  const giftVid = normalizeVid(giftItem.variantId);
-
-  // If the entire offer is disabled for app, remove the gift
-  if (!isOfferActive) {
-    cart.items.splice(giftIndex, 1);
-    return;
-  }
-
-  // Find matching tier
-  let matchedTier = tiers.find(t => normalizeVid(t.giftVariantId) === giftVid);
-  if (!matchedTier && tiers.length > 0) {
-    const itemTitle = String(giftItem.title || '').toLowerCase();
-    matchedTier = tiers.find(t => t.enabled !== false && t.enabledInApp !== false && String(t.title || t.giftTitle || '').toLowerCase() === itemTitle)
-      || tiers.find(t => t.enabled !== false && t.enabledInApp !== false);
-  }
-
-  if (!matchedTier || matchedTier.enabled === false || matchedTier.enabledInApp === false) {
-    cart.items.splice(giftIndex, 1);
-    return;
-  }
-
-  const minSpend = Number(matchedTier.min || matchedTier.threshold || 0);
-  const diamondSpend = calculateDiamondSpend(cart.items);
-
-  // If diamond spend falls below the tier threshold, automatically remove the gift!
-  if (diamondSpend < minSpend || minSpend <= 0) {
-    cart.items.splice(giftIndex, 1);
-    return;
-  }
-
-  // Otherwise, adjust quantity according to tier scaling logic
-  let targetQty = 1;
-  if (matchedTier.scaleQuantityWithSpend === true && minSpend > 0) {
-    const rawMultiple = Math.floor(diamondSpend / minSpend);
-    const limit = matchedTier.allocationLimit ? Number(matchedTier.allocationLimit) : null;
-    targetQty = limit ? Math.min(limit, rawMultiple) : rawMultiple;
-    targetQty = Math.max(1, targetQty);
-  }
-
-  // Ensure free gift properties, zero price, and scaled quantity
-  cart.items[giftIndex].quantity = targetQty;
-  cart.items[giftIndex].price = "0";
-  cart.items[giftIndex].finalPrice = "0";
-  cart.items[giftIndex].isFreeGift = true;
-  cart.items[giftIndex].properties = {
-    ...(cart.items[giftIndex].properties || {}),
-    _is_free_gift: "true",
-  };
-}
-
 export default async function cartRoutes(fastify) {
 
   // Merge helper function
   async function mergeCartsIfNeeded(userId, sessionId, context) {
-    if (!userId || !sessionId) return null;
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid || !sid) return null;
 
     // Find both carts
-    const userQuery = buildCartQuery(userId, null, context);
+    const userQuery = buildCartQuery(uid, null, context);
     // Only a true guest cart (no owner) is merged. A row that already belongs to a user is
     // not a guest cart: merging it re-added items that were removed on the website (whose
     // sync writes a different row) and could even pull in another account's cart on a
     // shared device.
-    const sessionQuery = { ...buildCartQuery(null, sessionId, context), userId: null };
+    const sessionQuery = { ...buildCartQuery(null, sid, context), userId: null };
 
     const [userCart, sessionCart] = await Promise.all([
       prisma.cart.findFirst({ where: userQuery, orderBy: { updatedAt: 'desc' } }),
@@ -329,29 +204,42 @@ export default async function cartRoutes(fastify) {
     }
 
     if (sessionCart && sessionCart.items && sessionCart.items.length > 0) {
+      let sessionItems = typeof sessionCart.items === 'string' ? JSON.parse(sessionCart.items) : sessionCart.items;
+      if (!Array.isArray(sessionItems)) sessionItems = [];
+      const nowIso = new Date().toISOString();
+      const promotedVids = sessionItems.map(i => normalizeVariantId(i.variantId)).filter(Boolean);
+
       if (!userCart) {
+        const stampedItems = sessionItems.map(item => ({
+          ...item,
+          addedAt: item.addedAt || nowIso,
+          updatedAt: nowIso,
+        }));
         try {
-          await prisma.cart.update({ where: { id: sessionCart.id }, data: { userId: String(userId), sessionId: null } });
+          await prisma.cart.update({
+            where: { id: sessionCart.id },
+            data: { userId: uid, sessionId: null, items: stampedItems, updatedAt: new Date() },
+          });
         } catch (e) {
           console.error("Cart merge update error (likely race condition):", e.message);
         }
-        return { ...sessionCart, userId: String(userId), sessionId: null };
+        await clearRemovedVariants({ userId: uid, variantIds: promotedVids });
+        await waitForMirror(mirrorCartToWebsite({ userId: uid, items: stampedItems, context }));
+        return { ...sessionCart, items: stampedItems, userId: uid, sessionId: null };
       } else {
         // Merge items
-        const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
-        let sessionItems = typeof sessionCart.items === 'string' ? JSON.parse(sessionCart.items) : sessionCart.items;
         let userItems = typeof userCart.items === 'string' ? JSON.parse(userCart.items) : userCart.items;
-        if (!Array.isArray(sessionItems)) sessionItems = [];
         if (!Array.isArray(userItems)) userItems = [];
 
         sessionItems.forEach(sessionItem => {
-          const targetVid = normalizeVid(sessionItem.variantId);
-          const existingIndex = userItems.findIndex(i => normalizeVid(i.variantId) === targetVid);
+          const targetVid = normalizeVariantId(sessionItem.variantId);
+          const existingIndex = userItems.findIndex(i => normalizeVariantId(i.variantId) === targetVid);
 
           if (existingIndex > -1) {
-            userItems[existingIndex].quantity += (sessionItem.quantity || 1);
+            userItems[existingIndex].quantity = Number(userItems[existingIndex].quantity || 0) + Number(sessionItem.quantity || 1);
+            userItems[existingIndex].updatedAt = nowIso;
           } else {
-            userItems.push(sessionItem);
+            userItems.push({ ...sessionItem, addedAt: sessionItem.addedAt || nowIso, updatedAt: nowIso });
           }
         });
 
@@ -359,8 +247,8 @@ export default async function cartRoutes(fastify) {
 
         syncInsuranceQuantity(userCart);
         await syncFreeGiftQuantity(userCart);
-        userCart.totalAmount = userCart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-        userCart.totalQuantity = userCart.items.reduce((sum, item) => sum + item.quantity, 0);
+        userCart.totalAmount = computeCartTotal(userCart.items);
+        userCart.totalQuantity = computeCartQty(userCart.items);
         userCart.updatedAt = new Date();
 
         try {
@@ -369,20 +257,120 @@ export default async function cartRoutes(fastify) {
         } catch (e) {
           console.error("Cart merge delete error (likely race condition):", e.message);
         }
-        mirrorCartToWebsite({ userId, items: userCart.items, context });
+        await clearRemovedVariants({ userId: uid, variantIds: promotedVids });
+        await waitForMirror(mirrorCartToWebsite({ userId: uid, items: userCart.items, context }));
         return userCart;
       }
     }
     return userCart;
   }
 
-  // GET /api/cart/get
+  async function handleGetCart(params, reply) {
+    const { userId, sessionId, context = 'storefront', source } = params || {};
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
+
+    let cart = null;
+
+    if (uid && sid) {
+      cart = await mergeCartsIfNeeded(uid, sid, context);
+    }
+
+    if (!cart) {
+      const query = buildCartQuery(uid, sid, context);
+      cart = await prisma.cart.findFirst({ where: query, orderBy: { updatedAt: 'desc' } });
+    }
+
+    // Live Pricing Recalculation Step
+    if (cart && cart.items) {
+      let cartItems = typeof cart.items === 'string' ? JSON.parse(cart.items) : cart.items;
+      if (!Array.isArray(cartItems)) cartItems = [];
+
+      if (cartItems.length > 0) {
+        const variantIds = cartItems.map(item => normalizeVariantId(item.variantId));
+
+        const liveProducts = await prisma.product.findMany({
+          where: {
+            variants: { some: { id: { in: variantIds } } }
+          },
+          include: { variants: true }
+        });
+
+        let cartChanged = false;
+
+        cartItems = cartItems.map(item => {
+          const isFree = isFreeGiftItemCheck(item);
+
+          if (isFree) {
+            item.price = "0";
+            item.finalPrice = "0";
+            item.isFreeGift = true;
+            return item;
+          }
+
+          const vid = normalizeVariantId(item.variantId);
+          const liveProduct = liveProducts.find(p => p.variants && p.variants.some(v => String(v.id).includes(vid)));
+
+          if (liveProduct) {
+            const liveVariant = liveProduct.variants.find(v => String(v.id).includes(vid));
+            const livePrice = Number(liveVariant.price || 0);
+
+            if (livePrice > 0 && livePrice !== Number(item.price || 0)) {
+              item.price = String(livePrice);
+              item.finalPrice = String(livePrice);
+              cartChanged = true;
+            }
+
+            const stockValue = liveVariant.inStock ?? liveVariant.availableForSale;
+            const trueInStock = stockValue === true || stockValue === "true" || stockValue === 1 || stockValue === "1" || liveVariant.inventory_quantity > 0;
+            if (item.variantInStock !== trueInStock) {
+              item.variantInStock = trueInStock;
+              cartChanged = true;
+            }
+
+            const liveLeadTime = liveProduct.productMetafields?.lead_time;
+            if (liveLeadTime != null && String(liveLeadTime).trim() !== "" && parseLeadTimeDays(item.leadTime) !== parseLeadTimeDays(liveLeadTime)) {
+              item.leadTime = parseLeadTimeDays(liveLeadTime);
+              const itemIsInStock = isLineInStock(item.inStock);
+              item.shippingDate = getShippingDateValue({ inStock: itemIsInStock, leadTime: item.leadTime });
+              cartChanged = true;
+            }
+          }
+          return item;
+        });
+
+        cart.items = cartItems;
+        const initialCount = cart.items.length;
+        await syncFreeGiftQuantity(cart);
+        if (cartChanged || cart.items.length !== initialCount) {
+          cart.totalAmount = computeCartTotal(cart.items);
+          cart.totalQuantity = computeCartQty(cart.items);
+          await persistRepricedCart(cart);
+        }
+      }
+      if (cart && source && source !== cart.source && source.startsWith('app')) {
+        cart.source = source;
+        await prisma.cart.update({ where: { id: cart.id }, data: { source } });
+      }
+    } else if (cart && source && source !== cart.source && source.startsWith('app')) {
+      cart.source = source;
+      await prisma.cart.update({ where: { id: cart.id }, data: { source } });
+    }
+
+    const result = cart || { items: [], totalAmount: 0, totalQuantity: 0, context };
+    return reply.send(formatCartForFrontend(result));
+  }
+
+  // POST /api/cart/merge
   fastify.post('/merge', async (request, reply) => {
-    const { userId, sessionId, context = 'storefront', source } = request.body || {};
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
-    
+    const { userId, sessionId, context = 'storefront' } = request.body || {};
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
+
     try {
-      const cart = await mergeCartsIfNeeded(userId, sessionId, context);
+      const cart = await mergeCartsIfNeeded(uid, sid, context);
       const result = cart || { items: [], totalAmount: 0, totalQuantity: 0, context };
       return reply.send(formatCartForFrontend(result));
     } catch (err) {
@@ -392,199 +380,30 @@ export default async function cartRoutes(fastify) {
   });
 
   fastify.post('/get', async (request, reply) => {
-    const { userId, sessionId, context = 'storefront', source } = request.body || request.query || {};
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
-
-    let cart = null;
-
-    if (userId && sessionId) {
-      cart = await mergeCartsIfNeeded(userId, sessionId, context);
-    }
-
-    if (!cart) {
-      const query = buildCartQuery(userId, sessionId, context);
-      cart = await prisma.cart.findFirst({ where: query, orderBy: { updatedAt: 'desc' } });
-    }
-
-    // Live Pricing Recalculation Step
-    if (cart && cart.items) {
-      let cartItems = typeof cart.items === 'string' ? JSON.parse(cart.items) : cart.items;
-      if (!Array.isArray(cartItems)) cartItems = [];
-
-      if (cartItems.length > 0) {
-        const variantIds = cartItems.map(item => String(item.variantId || '').replace(/.*ProductVariant\//i, '').trim());
-
-        const liveProducts = await prisma.product.findMany({
-          where: {
-            variants: { some: { id: { in: variantIds } } }
-          },
-          include: { variants: true }
-        });
-
-        let cartChanged = false;
-
-        cartItems = cartItems.map(item => {
-          const isFree = isFreeGiftItemCheck(item);
-
-          if (isFree) {
-            item.price = "0";
-            item.finalPrice = "0";
-            item.isFreeGift = true;
-            return item;
-          }
-
-          const vid = String(item.variantId || '').replace(/.*ProductVariant\//i, '').trim();
-          const liveProduct = liveProducts.find(p => p.variants && p.variants.some(v => String(v.id).includes(vid)));
-
-            if (liveProduct) {
-              const liveVariant = liveProduct.variants.find(v => String(v.id).includes(vid));
-              const livePrice = Number(liveVariant.price || 0);
-
-              if (livePrice > 0 && livePrice !== Number(item.price || 0)) {
-                item.price = String(livePrice);
-                item.finalPrice = String(livePrice);
-                cartChanged = true;
-              }
-
-              const stockValue = liveVariant.inStock ?? liveVariant.availableForSale;
-              const trueInStock = stockValue === true || stockValue === "true" || stockValue === 1 || stockValue === "1" || liveVariant.inventory_quantity > 0;
-              if (item.variantInStock !== trueInStock) {
-                item.variantInStock = trueInStock;
-                cartChanged = true;
-              }
-
-              const liveLeadTime = liveProduct.productMetafields?.lead_time;
-              if (liveLeadTime != null && String(liveLeadTime).trim() !== "" && parseLeadTimeDays(item.leadTime) !== parseLeadTimeDays(liveLeadTime)) {
-                item.leadTime = parseLeadTimeDays(liveLeadTime);
-                const itemIsInStock = item.inStock !== false && item.inStock !== "false";
-                item.shippingDate = getShippingDateValue({ inStock: itemIsInStock, leadTime: item.leadTime });
-                cartChanged = true;
-              }
-            }
-            return item;
-        });
-
-        cart.items = cartItems;
-        const initialCount = cart.items.length;
-        await syncFreeGiftQuantity(cart);
-        if (cartChanged || cart.items.length !== initialCount) {
-          cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-          cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-          await persistRepricedCart(cart);
-        }
-      }
-      if (cart && source && source !== cart.source && source.startsWith('app')) {
-        cart.source = source;
-        await prisma.cart.update({ where: { id: cart.id }, data: { source } });
-      }
-    } else if (cart && source && source !== cart.source && source.startsWith('app')) {
-      cart.source = source;
-      await prisma.cart.update({ where: { id: cart.id }, data: { source } });
-    }
-
-    const result = cart || { items: [], totalAmount: 0, totalQuantity: 0, context };
-    return reply.send(formatCartForFrontend(result));
+    return handleGetCart(request.body || request.query || {}, reply);
   });
 
   fastify.get('/get', async (request, reply) => {
-    const { userId, sessionId, context = 'storefront', source } = request.query;
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
-
-    let cart = null;
-
-    if (userId && sessionId) {
-      cart = await mergeCartsIfNeeded(userId, sessionId, context);
-    }
-
-    if (!cart) {
-      const query = buildCartQuery(userId, sessionId, context);
-      cart = await prisma.cart.findFirst({ where: query, orderBy: { updatedAt: 'desc' } });
-    }
-
-    // Live Pricing Recalculation Step
-    if (cart && cart.items) {
-      let cartItems = typeof cart.items === 'string' ? JSON.parse(cart.items) : cart.items;
-      if (!Array.isArray(cartItems)) cartItems = [];
-
-      if (cartItems.length > 0) {
-        const variantIds = cartItems.map(item => String(item.variantId || '').replace(/.*ProductVariant\//i, '').trim());
-
-        const liveProducts = await prisma.product.findMany({
-          where: {
-            variants: { some: { id: { in: variantIds } } }
-          },
-          include: { variants: true }
-        });
-
-        let cartChanged = false;
-
-        cartItems = cartItems.map(item => {
-          const isFree = isFreeGiftItemCheck(item);
-
-          if (isFree) {
-            item.price = "0";
-            item.finalPrice = "0";
-            item.isFreeGift = true;
-            return item;
-          }
-
-          const vid = String(item.variantId || '').replace(/.*ProductVariant\//i, '').trim();
-          const liveProduct = liveProducts.find(p => p.variants && p.variants.some(v => String(v.id).includes(vid)));
-
-            if (liveProduct) {
-              const liveVariant = liveProduct.variants.find(v => String(v.id).includes(vid));
-              const livePrice = Number(liveVariant.price || 0);
-
-              if (livePrice > 0 && livePrice !== Number(item.price || 0)) {
-                item.price = String(livePrice);
-                item.finalPrice = String(livePrice);
-                cartChanged = true;
-              }
-
-              const stockValue = liveVariant.inStock ?? liveVariant.availableForSale;
-              const trueInStock = stockValue === true || stockValue === "true" || stockValue === 1 || stockValue === "1" || liveVariant.inventory_quantity > 0;
-              if (item.variantInStock !== trueInStock) {
-                item.variantInStock = trueInStock;
-                cartChanged = true;
-              }
-
-              const liveLeadTime = liveProduct.productMetafields?.lead_time;
-              if (liveLeadTime != null && String(liveLeadTime).trim() !== "" && parseLeadTimeDays(item.leadTime) !== parseLeadTimeDays(liveLeadTime)) {
-                item.leadTime = parseLeadTimeDays(liveLeadTime);
-                const itemIsInStock = item.inStock !== false && item.inStock !== "false";
-                item.shippingDate = getShippingDateValue({ inStock: itemIsInStock, leadTime: item.leadTime });
-                cartChanged = true;
-              }
-            }
-            return item;
-        });
-
-        cart.items = cartItems;
-        const initialCount = cart.items.length;
-        await syncFreeGiftQuantity(cart);
-        if (cartChanged || cart.items.length !== initialCount) {
-          cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-          cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
-          await persistRepricedCart(cart);
-        }
-      }
-      if (cart && source && source !== cart.source && source.startsWith('app')) {
-        cart.source = source;
-        await prisma.cart.update({ where: { id: cart.id }, data: { source } });
-      }
-    } else if (cart && source && source !== cart.source && source.startsWith('app')) {
-      cart.source = source;
-      await prisma.cart.update({ where: { id: cart.id }, data: { source } });
-    }
-
-    const result = cart || { items: [], totalAmount: 0, totalQuantity: 0, context };
-    return reply.send(formatCartForFrontend(result));
+    return handleGetCart(request.query || {}, reply);
   });
+
+  async function deleteDuplicateUserCarts(userId, context, keepCartId) {
+    const uid = normalizeUserId(userId);
+    if (!uid || !keepCartId) return;
+    await prisma.cart.deleteMany({
+      where: {
+        ...buildCartQuery(uid, null, context),
+        id: { not: keepCartId },
+      },
+    }).catch(() => {});
+  }
 
   // POST /api/cart/add
   fastify.post('/add', async (request, reply) => {
-    const { userId, sessionId, product, context = 'storefront', source } = request.body;
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
+    const { userId, sessionId, product, context = 'storefront', source } = request.body || {};
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
 
     // Determine order_source ('ios', 'android', or 'web')
     const incomingSource = String(
@@ -605,8 +424,7 @@ export default async function cartRoutes(fastify) {
       resolvedOrderSource = "web";
     }
 
-    const lookupQuery = buildCartQuery(userId, sessionId, context);
-    let cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
+    let cart = await resolveIdentityCart(uid, sid, context);
     if (!cart) {
       cart = { items: [], totalAmount: 0, totalQuantity: 0, context };
     } else if (typeof cart.items === 'string') {
@@ -614,11 +432,11 @@ export default async function cartRoutes(fastify) {
     }
     if (!Array.isArray(cart.items)) cart.items = [];
 
-    const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
     const isBoolTrue = (v) => v === true || v === "true" || v === 1 || v === "1";
-    const targetVid = normalizeVid(product.variantId);
+    const targetVid = normalizeVariantId(product.variantId);
     const productInStock = product.inStock !== undefined ? isBoolTrue(product.inStock) : true;
     const incomingQty = Math.max(1, Number(product.quantity || 1));
+    const nowIso = new Date().toISOString();
 
     // Hydrate lead_time metafield from DB when caller omitted it (e.g. wishlist/quick-add without metafield)
     const rawIncomingLead = product.leadTime ?? product.metafields?.lead_time ?? product.productMetafields?.lead_time;
@@ -643,18 +461,19 @@ export default async function cartRoutes(fastify) {
     );
 
     const inStockIndex = cart.items.findIndex(i =>
-      normalizeVid(i.variantId) === targetVid && (i.inStock === undefined || isBoolTrue(i.inStock))
+      normalizeVariantId(i.variantId) === targetVid && (i.inStock === undefined || isBoolTrue(i.inStock))
     );
     const mtoIndex = cart.items.findIndex(i =>
-      normalizeVid(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
+      normalizeVariantId(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
     );
 
     if (isFreeGift) {
-      const existingFreeIdx = cart.items.findIndex(i => normalizeVid(i.variantId) === targetVid);
+      const existingFreeIdx = cart.items.findIndex(i => normalizeVariantId(i.variantId) === targetVid);
       if (existingFreeIdx > -1) {
         cart.items[existingFreeIdx].order_source = resolvedOrderSource;
         cart.items[existingFreeIdx].orderSource = resolvedOrderSource;
         cart.items[existingFreeIdx].quantity = incomingQty;
+        cart.items[existingFreeIdx].updatedAt = nowIso;
       } else {
         cart.items.unshift(stripCartItemHeavyFields(withCartDispatch({
           ...product,
@@ -662,7 +481,8 @@ export default async function cartRoutes(fastify) {
           orderSource: resolvedOrderSource,
           quantity: incomingQty,
           variantInStock: Boolean(productInStock),
-          addedAt: new Date().toISOString()
+          addedAt: nowIso,
+          updatedAt: nowIso
         }, productInStock)));
       }
     } else if (productInStock) {
@@ -673,6 +493,7 @@ export default async function cartRoutes(fastify) {
           quantity: 1,
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
+          updatedAt: nowIso,
         }, true);
 
         if (!product.fromCart) {
@@ -682,6 +503,7 @@ export default async function cartRoutes(fastify) {
               quantity: Number(cart.items[mtoIndex].quantity || 1) + incomingQty,
               order_source: resolvedOrderSource,
               orderSource: resolvedOrderSource,
+              updatedAt: nowIso,
             }, false);
           } else {
             const mtoItem = stripCartItemHeavyFields(withCartDispatch({
@@ -690,7 +512,8 @@ export default async function cartRoutes(fastify) {
               order_source: resolvedOrderSource,
               orderSource: resolvedOrderSource,
               quantity: incomingQty,
-              addedAt: new Date().toISOString()
+              addedAt: nowIso,
+              updatedAt: nowIso
             }, false));
             cart.items.splice(inStockIndex, 0, mtoItem);
           }
@@ -703,7 +526,8 @@ export default async function cartRoutes(fastify) {
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
           quantity: 1,
-          addedAt: new Date().toISOString()
+          addedAt: nowIso,
+          updatedAt: nowIso
         }, true));
         cart.items.unshift(inStockItem);
 
@@ -711,12 +535,13 @@ export default async function cartRoutes(fastify) {
         if (incomingQty > 1) {
           const extraMtoQty = incomingQty - 1;
           const currentMtoIdx = cart.items.findIndex(i =>
-            normalizeVid(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
+            normalizeVariantId(i.variantId) === targetVid && (i.inStock === false || i.inStock === "false")
           );
           if (currentMtoIdx > -1) {
             cart.items[currentMtoIdx] = withCartDispatch({
               ...cart.items[currentMtoIdx],
               quantity: Number(cart.items[currentMtoIdx].quantity || 1) + extraMtoQty,
+              updatedAt: nowIso,
             }, false);
           } else {
             const mtoItem = stripCartItemHeavyFields(withCartDispatch({
@@ -725,7 +550,8 @@ export default async function cartRoutes(fastify) {
               order_source: resolvedOrderSource,
               orderSource: resolvedOrderSource,
               quantity: extraMtoQty,
-              addedAt: new Date().toISOString()
+              addedAt: nowIso,
+              updatedAt: nowIso
             }, false));
             cart.items.unshift(mtoItem);
           }
@@ -738,6 +564,7 @@ export default async function cartRoutes(fastify) {
           ...cart.items[mtoIndex],
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
+          updatedAt: nowIso,
           quantity: !product.fromCart
             ? Number(cart.items[mtoIndex].quantity || 1) + incomingQty
             : cart.items[mtoIndex].quantity,
@@ -749,7 +576,8 @@ export default async function cartRoutes(fastify) {
           order_source: resolvedOrderSource,
           orderSource: resolvedOrderSource,
           quantity: incomingQty,
-          addedAt: new Date().toISOString()
+          addedAt: nowIso,
+          updatedAt: nowIso
         }, false)));
       }
     }
@@ -758,8 +586,8 @@ export default async function cartRoutes(fastify) {
     await syncFreeGiftQuantity(cart);
 
     // Recalculate totals
-    cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-    cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+    cart.totalAmount = computeCartTotal(cart.items);
+    cart.totalQuantity = computeCartQty(cart.items);
     cart.updatedAt = new Date();
     cart.context = context;
 
@@ -768,13 +596,21 @@ export default async function cartRoutes(fastify) {
     if (cart.id) {
       cart = await prisma.cart.update({
         where: { id: cart.id },
-        data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, context: cart.context, source: cart.source, updatedAt: new Date() }
+        data: {
+          userId: cart.userId || uid || null,
+          items: cart.items,
+          totalAmount: cart.totalAmount,
+          totalQuantity: cart.totalQuantity,
+          context: cart.context,
+          source: cart.source,
+          updatedAt: new Date()
+        }
       });
     } else {
       cart = await prisma.cart.create({
         data: {
-          userId: userId ? String(userId) : null,
-          sessionId: sessionId || null,
+          userId: uid || null,
+          sessionId: sid || null,
           context: cart.context,
           source: cart.source || 'web',
           items: cart.items,
@@ -784,7 +620,11 @@ export default async function cartRoutes(fastify) {
       });
     }
 
-    mirrorCartToWebsite({ userId, items: cart?.items, context });
+    if (uid) {
+      await deleteDuplicateUserCarts(uid, context, cart.id);
+      if (targetVid) await clearRemovedVariants({ userId: uid, variantIds: [targetVid] });
+    }
+    await waitForMirror(mirrorCartToWebsite({ userId: uid, items: cart?.items, context }));
     return reply.send(formatCartForFrontend(cart));
   });
 
@@ -808,10 +648,11 @@ export default async function cartRoutes(fastify) {
   // POST /api/cart/remove
   fastify.post('/remove', async (request, reply) => {
     const { userId, sessionId, variantId, inStock, lineId, context = 'storefront' } = request.body || {};
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
 
-    const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
-    let targetVid = normalizeVid(variantId);
+    let targetVid = normalizeVariantId(variantId);
     // Same stock rule as formatCartForFrontend, so the line the app shows is the line we remove.
     let targetInStock = inStock === undefined || inStock === null ? undefined : isLineInStock(inStock);
 
@@ -819,7 +660,7 @@ export default async function cartRoutes(fastify) {
     if (lineId) {
       const m = String(lineId).match(/^(.*)_(instock|mto)$/);
       if (m) {
-        if (!targetVid) targetVid = normalizeVid(m[1]);
+        if (!targetVid) targetVid = normalizeVariantId(m[1]);
         if (targetInStock === undefined) targetInStock = m[2] === 'instock';
       }
     }
@@ -827,9 +668,9 @@ export default async function cartRoutes(fastify) {
 
     try {
       // Merge guest + user carts first (exactly like /get) so we never edit a stale duplicate.
-      if (userId && sessionId) {
+      if (uid && sid) {
         try {
-          await mergeCartsIfNeeded(userId, sessionId, context);
+          await mergeCartsIfNeeded(uid, sid, context);
         } catch (e) {
           console.error("Cart remove merge error:", e.message);
         }
@@ -837,29 +678,37 @@ export default async function cartRoutes(fastify) {
 
       // Remove the line from every cart row belonging to this identity (duplicate rows
       // with numeric vs gid user ids, or a leftover guest cart, would otherwise bring it back).
-      const carts = await prisma.cart.findMany({ where: buildCartQuery(userId, sessionId, context), orderBy: { updatedAt: 'desc' } });
+      const carts = await prisma.cart.findMany({ where: buildCartQuery(uid, sid, context), orderBy: { updatedAt: 'desc' } });
+      const removedItems = [];
 
       for (const row of carts) {
         let items = typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
         if (!Array.isArray(items)) items = [];
-        if (!items.some(i => normalizeVid(i.variantId) === targetVid)) continue;
+        if (!items.some(i => normalizeVariantId(i.variantId) === targetVid)) continue;
 
         let nextItems;
         if (targetInStock !== undefined) {
-          nextItems = items.filter(i => !(normalizeVid(i.variantId) === targetVid && isLineInStock(i.inStock) === targetInStock));
+          nextItems = items.filter(i => !(normalizeVariantId(i.variantId) === targetVid && isLineInStock(i.inStock) === targetInStock));
           // Stored stock flag drifted from what the app displayed → remove by variant.
           if (nextItems.length === items.length) {
-            nextItems = items.filter(i => normalizeVid(i.variantId) !== targetVid);
+            nextItems = items.filter(i => normalizeVariantId(i.variantId) !== targetVid);
           }
         } else {
-          nextItems = items.filter(i => normalizeVid(i.variantId) !== targetVid);
+          nextItems = items.filter(i => normalizeVariantId(i.variantId) !== targetVid);
+        }
+
+        const removedSet = new Set(nextItems);
+        for (const item of items) {
+          if (!removedSet.has(item) && normalizeVariantId(item.variantId) === targetVid) {
+            removedItems.push(item);
+          }
         }
 
         const working = { ...row, items: nextItems };
         syncInsuranceQuantity(working);
         await syncFreeGiftQuantity(working);
-        const totalAmount = working.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-        const totalQuantity = working.items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+        const totalAmount = computeCartTotal(working.items);
+        const totalQuantity = computeCartQty(working.items);
 
         await prisma.cart.update({
           where: { id: row.id },
@@ -867,9 +716,36 @@ export default async function cartRoutes(fastify) {
         });
       }
 
-      const cart = await resolveIdentityCart(userId, sessionId, context);
-      // Without this the website's next cart sync writes the removed item back.
-      mirrorCartToWebsite({ userId, items: cart?.items || [], context });
+      const cart = await resolveIdentityCart(uid, sid, context);
+      if (uid && cart?.id) {
+        await deleteDuplicateUserCarts(uid, context, cart.id);
+      }
+
+      const remainingItems = Array.isArray(cart?.items)
+        ? cart.items
+        : typeof cart?.items === 'string'
+          ? JSON.parse(cart.items)
+          : [];
+      const remainingHasVariant = Array.isArray(remainingItems) && remainingItems.some(i => normalizeVariantId(i.variantId) === targetVid);
+      const extraRemovedVariantIds = uid && !remainingHasVariant ? [targetVid] : [];
+
+      if (uid && !remainingHasVariant) {
+        await recordRemovedVariants({
+          userId: uid,
+          removedItems,
+          removedVariantIds: [targetVid],
+        });
+      }
+
+      // Wait briefly so the website MongoDB document reflects this deletion before the response returns.
+      await waitForMirror(
+        mirrorCartToWebsite({
+          userId: uid,
+          items: remainingItems || [],
+          context,
+          extraRemovedVariantIds,
+        })
+      );
       return reply.send(formatCartForFrontend(cart || { items: [], totalAmount: 0, totalQuantity: 0, context }));
     } catch (err) {
       console.error("Cart remove error:", err);
@@ -879,20 +755,22 @@ export default async function cartRoutes(fastify) {
 
   // POST /api/cart/update
   fastify.post('/update', async (request, reply) => {
-    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, color, image, price, finalPrice, compareAtPrice, comparePrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, shippingDate, orderStatus, context = 'storefront', source } = request.body;
+    const { userId, sessionId, currentVariantId, nextVariantId, quantity, size, color, image, price, finalPrice, compareAtPrice, comparePrice, variantTitle, inStock, currentInStock, sku, goldWeight, diamondTotalPcs, diamondCarat, leadTime, estDelivery, shippingDate, orderStatus, context = 'storefront', source } = request.body || {};
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
 
-    const lookupQuery = buildCartQuery(userId, sessionId, context);
-    const cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
+    const cart = await resolveIdentityCart(uid, sid, context);
 
     if (cart) {
       if (typeof cart.items === 'string') cart.items = JSON.parse(cart.items);
       if (!Array.isArray(cart.items)) cart.items = [];
 
-      const normalizeVid = (id) => String(id || '').replace(/.*ProductVariant\//i, '').trim();
       const isBoolTrue = (v) => v === true || v === "true" || v === 1 || v === "1";
-      const targetVid = normalizeVid(currentVariantId);
+      const targetVid = normalizeVariantId(currentVariantId);
+      const nowIso = new Date().toISOString();
       const itemIndex = cart.items.findIndex(i => {
-        const matchVid = normalizeVid(i.variantId) === targetVid;
+        const matchVid = normalizeVariantId(i.variantId) === targetVid;
         if (currentInStock !== undefined) {
            const itemInStock = i.inStock !== undefined ? isBoolTrue(i.inStock) : true;
            const targetInStock = isBoolTrue(currentInStock);
@@ -900,8 +778,15 @@ export default async function cartRoutes(fastify) {
         }
         return matchVid;
       });
+
+      let extraRemovedVariantIds = [];
+      let swappedOutItemSnapshot = null;
+      let effectiveNextVid = targetVid;
+      let variantChanged = false;
+
       if (itemIndex > -1) {
-        const currentItem = cart.items[itemIndex];
+        let currentItem = cart.items[itemIndex];
+        swappedOutItemSnapshot = { ...currentItem };
         const wasItemInStock = currentItem.inStock !== undefined ? isBoolTrue(currentItem.inStock) : true;
 
         let fNextVid = nextVariantId;
@@ -929,8 +814,8 @@ export default async function cartRoutes(fastify) {
           }
         }
 
-        const effectiveNextVid = normalizeVid(fNextVid || currentItem.variantId);
-        const variantChanged = effectiveNextVid !== targetVid;
+        effectiveNextVid = normalizeVariantId(fNextVid || currentItem.variantId);
+        variantChanged = effectiveNextVid !== targetVid;
 
         if (fNextVid) {
           currentItem.variantId = fNextVid;
@@ -952,6 +837,7 @@ export default async function cartRoutes(fastify) {
           if (shippingDate !== undefined) currentItem.shippingDate = shippingDate;
           if (orderStatus !== undefined) currentItem.orderStatus = orderStatus;
         }
+        currentItem.updatedAt = nowIso;
 
         const newQty = quantity !== undefined ? Math.max(1, Number(quantity || 1)) : Math.max(1, Number(currentItem.quantity || 1));
         const isItemFreeGift = Boolean(
@@ -970,12 +856,12 @@ export default async function cartRoutes(fastify) {
 
           const otherInStockIdx = cart.items.findIndex((i, idx) =>
             idx !== itemIndex &&
-            normalizeVid(i.variantId) === effectiveNextVid &&
+            normalizeVariantId(i.variantId) === effectiveNextVid &&
             (i.inStock === undefined || isBoolTrue(i.inStock))
           );
           const otherMtoIdx = cart.items.findIndex((i, idx) =>
             idx !== itemIndex &&
-            normalizeVid(i.variantId) === effectiveNextVid &&
+            normalizeVariantId(i.variantId) === effectiveNextVid &&
             (i.inStock === false || i.inStock === "false")
           );
 
@@ -985,6 +871,7 @@ export default async function cartRoutes(fastify) {
               ...currentItem,
               variantInStock: true,
               quantity: 1,
+              updatedAt: nowIso,
             }, true);
             cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
 
@@ -994,13 +881,15 @@ export default async function cartRoutes(fastify) {
                 cart.items[otherMtoIdx] = withCartDispatch({
                   ...cart.items[otherMtoIdx],
                   quantity: Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty,
+                  updatedAt: nowIso,
                 }, false);
               } else {
                 const mtoClone = stripCartItemHeavyFields(withCartDispatch({
                   ...currentItem,
                   variantInStock: true,
                   quantity: extraMtoQty,
-                  addedAt: new Date().toISOString()
+                  addedAt: nowIso,
+                  updatedAt: nowIso
                 }, false));
                 cart.items.splice(itemIndex, 0, mtoClone);
               }
@@ -1010,6 +899,7 @@ export default async function cartRoutes(fastify) {
             currentItem = withCartDispatch({
               ...currentItem,
               quantity: newQty,
+              updatedAt: nowIso,
             }, false);
             cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
           } else {
@@ -1019,6 +909,7 @@ export default async function cartRoutes(fastify) {
                 ...currentItem,
                 variantInStock: true,
                 quantity: 1,
+                updatedAt: nowIso,
               }, true);
               cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
 
@@ -1028,13 +919,15 @@ export default async function cartRoutes(fastify) {
                   cart.items[otherMtoIdx] = withCartDispatch({
                     ...cart.items[otherMtoIdx],
                     quantity: Number(cart.items[otherMtoIdx].quantity || 1) + extraMtoQty,
+                    updatedAt: nowIso,
                   }, false);
                 } else {
                   const mtoClone = stripCartItemHeavyFields(withCartDispatch({
                     ...currentItem,
                     variantInStock: true,
                     quantity: extraMtoQty,
-                    addedAt: new Date().toISOString()
+                    addedAt: nowIso,
+                    updatedAt: nowIso
                   }, false));
                   cart.items.splice(itemIndex, 0, mtoClone);
                 }
@@ -1045,6 +938,7 @@ export default async function cartRoutes(fastify) {
                 cart.items[otherMtoIdx] = withCartDispatch({
                   ...cart.items[otherMtoIdx],
                   quantity: Number(cart.items[otherMtoIdx].quantity || 1) + newQty,
+                  updatedAt: nowIso,
                 }, false);
                 cart.items.splice(itemIndex, 1);
               } else {
@@ -1052,6 +946,7 @@ export default async function cartRoutes(fastify) {
                   ...currentItem,
                   variantInStock: Boolean(variantHasStock),
                   quantity: newQty,
+                  updatedAt: nowIso,
                 }, false);
                 cart.items[itemIndex] = stripCartItemHeavyFields(currentItem);
               }
@@ -1063,12 +958,33 @@ export default async function cartRoutes(fastify) {
       syncInsuranceQuantity(cart);
       await syncFreeGiftQuantity(cart);
 
-      cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.finalPrice || item.price || 0) * Number(item.quantity || 1)), 0);
-      cart.totalQuantity = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+      cart.totalAmount = computeCartTotal(cart.items);
+      cart.totalQuantity = computeCartQty(cart.items);
       cart.updatedAt = new Date();
       if (source) cart.source = source;
       await prisma.cart.update({ where: { id: cart.id }, data: { items: cart.items, totalAmount: cart.totalAmount, totalQuantity: cart.totalQuantity, source: cart.source, updatedAt: new Date() } });
-      mirrorCartToWebsite({ userId, items: cart.items, context });
+
+      if (uid) {
+        await deleteDuplicateUserCarts(uid, context, cart.id);
+        if (variantChanged && targetVid) {
+          const stillHasOld = cart.items.some(i => normalizeVariantId(i.variantId) === targetVid);
+          if (!stillHasOld) {
+            extraRemovedVariantIds = [targetVid];
+            await recordRemovedVariants({
+              userId: uid,
+              removedItems: swappedOutItemSnapshot ? [swappedOutItemSnapshot] : [],
+              removedVariantIds: [targetVid],
+            });
+          }
+        }
+        if (effectiveNextVid) {
+          await clearRemovedVariants({ userId: uid, variantIds: [effectiveNextVid] });
+        }
+      }
+
+      await waitForMirror(
+        mirrorCartToWebsite({ userId: uid, items: cart.items, context, extraRemovedVariantIds })
+      );
     }
 
     return reply.send(formatCartForFrontend(cart || { items: [], totalAmount: 0, totalQuantity: 0, context }));
@@ -1077,16 +993,17 @@ export default async function cartRoutes(fastify) {
   // POST /api/cart/sync
   fastify.post('/sync', async (request, reply) => {
     const { userId, sessionId, items, context = 'storefront', source } = request.body || {};
-    if (!userId && !sessionId) return reply.code(400).send({ error: 'Identity required' });
+    const uid = normalizeUserId(userId);
+    const sid = normalizeUserId(sessionId);
+    if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
     if (!Array.isArray(items)) return reply.code(400).send({ error: 'Items array is required' });
 
-    const lookupQuery = buildCartQuery(userId, sessionId, context);
-    let cart = await prisma.cart.findFirst({ where: lookupQuery, orderBy: { updatedAt: 'desc' } });
+    let cart = await resolveIdentityCart(uid, sid, context);
 
     if (!cart) {
       cart = {
-        userId: userId ? String(userId) : undefined,
-        sessionId: sessionId || undefined,
+        userId: uid || undefined,
+        sessionId: sid || undefined,
         context,
         items: [],
         totalAmount: 0,
@@ -1098,12 +1015,14 @@ export default async function cartRoutes(fastify) {
       if (!Array.isArray(cart.items)) cart.items = [];
     }
 
+    const nowIso = new Date().toISOString();
     const incomingItemsMapped = items.map(incomingItem => {
+      const incVid = normalizeVariantId(incomingItem.variantId);
       const existing = cart.items.find(i => {
         if (!i.variantId || !incomingItem.variantId) return false;
-        const matchVid = String(i.variantId).toLowerCase() === String(incomingItem.variantId).toLowerCase();
+        const matchVid = normalizeVariantId(i.variantId) === incVid;
         if (incomingItem.inStock !== undefined && matchVid) {
-          const itemInStock = i.inStock !== undefined ? Boolean(i.inStock) : true;
+          const itemInStock = isLineInStock(i.inStock);
           const targetInStock = Boolean(incomingItem.inStock);
           return itemInStock === targetInStock;
         }
@@ -1142,22 +1061,25 @@ export default async function cartRoutes(fastify) {
           inStock: (incomingItem.inStock !== undefined ? incomingItem.inStock : existing?.inStock) !== false,
           leadTime: parseLeadTimeDays(incomingItem.leadTime ?? existing?.leadTime),
         }),
+        addedAt: existing?.addedAt || nowIso,
+        updatedAt: nowIso,
       });
     });
 
     const existingItemsToKeep = (cart.items || []).filter(existing => {
       return !items.some(inc => {
         if (!inc.variantId || !existing.variantId) return false;
-        return String(inc.variantId).toLowerCase() === String(existing.variantId).toLowerCase();
+        return normalizeVariantId(inc.variantId) === normalizeVariantId(existing.variantId);
       });
     });
 
     cart.items = [...incomingItemsMapped, ...existingItemsToKeep.map(stripCartItemHeavyFields)];
 
     syncInsuranceQuantity(cart);
+    await syncFreeGiftQuantity(cart);
 
-    cart.totalAmount = cart.items.reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 1)), 0);
-    cart.totalQuantity = cart.items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+    cart.totalAmount = computeCartTotal(cart.items);
+    cart.totalQuantity = computeCartQty(cart.items);
     cart.updatedAt = new Date();
     cart.context = context;
 
@@ -1171,8 +1093,8 @@ export default async function cartRoutes(fastify) {
     } else {
       cart = await prisma.cart.create({
         data: {
-          userId: cart.userId || null,
-          sessionId: cart.sessionId || null,
+          userId: uid || null,
+          sessionId: sid || null,
           context: cart.context,
           source: cart.source || 'web',
           items: cart.items,
@@ -1182,7 +1104,12 @@ export default async function cartRoutes(fastify) {
       });
     }
 
-    mirrorCartToWebsite({ userId, items: cart?.items, context });
+    if (uid) {
+      await deleteDuplicateUserCarts(uid, context, cart.id);
+      const syncedVids = items.map(i => normalizeVariantId(i.variantId)).filter(Boolean);
+      if (syncedVids.length > 0) await clearRemovedVariants({ userId: uid, variantIds: syncedVids });
+    }
+    await waitForMirror(mirrorCartToWebsite({ userId: uid, items: cart?.items, context }));
     return reply.send(formatCartForFrontend(cart));
   });
 
@@ -1224,15 +1151,31 @@ export default async function cartRoutes(fastify) {
       return reply.code(500).send({ error: "Failed to validate coupon" });
     }
   });
-  fastify.post('/api/cart/clear', async (req, reply) => {
+  fastify.post('/clear', async (req, reply) => {
     try {
-      const { userId, sessionId, context = 'storefront' } = req.body;
-      const query = buildCartQuery(userId, sessionId, context);
-      const cart = await prisma.cart.findFirst({ where: query, orderBy: { updatedAt: 'desc' } });
-      if (cart) {
-        await prisma.cart.update({ where: { id: cart.id }, data: { items: [], totalQuantity: 0, totalAmount: 0 } });
+      const { userId, sessionId, context = 'storefront' } = req.body || {};
+      const uid = normalizeUserId(userId);
+      const sid = normalizeUserId(sessionId);
+      if (!uid && !sid) return reply.code(400).send({ error: 'Identity required' });
+
+      const query = buildCartQuery(uid, sid, context);
+      const carts = await prisma.cart.findMany({ where: query });
+      const existingItems = [];
+      for (const row of carts) {
+        const items = typeof row.items === 'string' ? JSON.parse(row.items) : row.items;
+        if (Array.isArray(items)) existingItems.push(...items);
       }
-      mirrorCartToWebsite({ userId, items: [], context });
+
+      if (carts.length > 0) {
+        await prisma.cart.updateMany({
+          where: { id: { in: carts.map(c => c.id) } },
+          data: { items: [], totalQuantity: 0, totalAmount: 0, updatedAt: new Date() },
+        });
+      }
+      if (uid) {
+        await recordCartCleared({ userId: uid, items: existingItems });
+      }
+      await waitForMirror(mirrorCartToWebsite({ userId: uid, items: [], context }));
       return { success: true };
     } catch (error) {
       return reply.code(500).send({ error: 'Failed to clear cart' });

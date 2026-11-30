@@ -12,23 +12,29 @@ let cachedTokenKey = null;
 let tokenExpiresAt = 0;
 
 export function getPhonePeConfig() {
-  const clientId = String(
-    process.env.PHONEPE_CLIENT_ID || process.env.PHONEPE_PROD_CLIENT_ID || process.env.PHONEPE_SANDBOX_CLIENT_ID || ""
-  ).trim();
-  const clientSecret = String(
-    process.env.PHONEPE_CLIENT_SECRET || process.env.PHONEPE_PROD_CLIENT_SECRET || process.env.PHONEPE_SANDBOX_CLIENT_SECRET || ""
-  ).trim();
-  const merchantId = String(
-    process.env.PHONEPE_MERCHANT_ID || process.env.PHONEPE_PROD_MERCHANT_ID || process.env.PHONEPE_SANDBOX_MERCHANT_ID || ""
-  ).trim();
-  const clientVersion = parseInt(
-    process.env.PHONEPE_CLIENT_VERSION || process.env.PHONEPE_PROD_CLIENT_VERSION || process.env.PHONEPE_SANDBOX_CLIENT_VERSION || "1",
-    10
-  );
-
   const rawEnv = String(process.env.PHONEPE_ENV || "").toLowerCase().trim();
+  const forceSandbox = ["sandbox", "uat", "test"].includes(rawEnv);
+  const forceProd = ["prod", "production", "live"].includes(rawEnv);
+
+  const pickEnv = (suffix, fallback = "") => {
+    const primary = `PHONEPE_${suffix}`;
+    const prod = `PHONEPE_PROD_${suffix}`;
+    const sandbox = `PHONEPE_SANDBOX_${suffix}`;
+    const val = forceSandbox
+      ? process.env[sandbox] || process.env[primary]
+      : forceProd
+        ? process.env[prod] || process.env[primary]
+        : process.env[primary] || process.env[prod] || process.env[sandbox];
+    return String(val || fallback).trim();
+  };
+
+  const clientId = pickEnv("CLIENT_ID");
+  const clientSecret = pickEnv("CLIENT_SECRET");
+  const merchantId = pickEnv("MERCHANT_ID");
+  const clientVersion = parseInt(pickEnv("CLIENT_VERSION", "1"), 10);
+
   const isSandbox =
-    ["sandbox", "uat", "test"].includes(rawEnv) || clientId.includes("_") || clientId.toLowerCase().includes("test");
+    forceSandbox || (!forceProd && (clientId.includes("_") || clientId.toLowerCase().includes("test")));
   const isProd = !isSandbox;
 
   const baseUrl = isProd ? "https://api.phonepe.com" : "https://api-preprod.phonepe.com";
