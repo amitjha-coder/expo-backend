@@ -7,6 +7,7 @@ import { validateNectorPoints } from "../utils/nectorValidator.js";
 import { getFreeGiftOfferSettings } from "./settings.js";
 import { createPhonePePayment, createPhonePeSdkOrder, getPhonePeOrderStatus, isPhonePeConfigured } from "../utils/phonepe.js";
 import { getShippingDateValue } from "../utils/dispatch.js";
+import { attachFulfilmentStores } from "../utils/fulfilmentStore.js";
 import { mirrorCartToWebsite, waitForMirror } from "../utils/websiteCartMirror.js";
 import { recordCartCleared } from "../utils/cartSyncState.js";
 import fs from 'fs';
@@ -497,6 +498,8 @@ async function createPartialCodOrder({
   customer,
   shippingAddress,
   billingAddress,
+  selectedStore = null,
+  deliveryType = "",
   razorpayOrderId,
   razorpayPaymentId,
   appliedCoupon,
@@ -510,11 +513,12 @@ async function createPartialCodOrder({
   const isInsuranceItem = (vid) => String(vid || "").includes(INSURANCE_VID);
   let dbLeadByVariant = {};
   let dbPriceByVariant = {};
+  let dbVars = [];
   if (rawCartItems.length > 0) {
     try {
       const vids = rawCartItems.map((i) => normalizeVariantId(i.variantId)).filter(Boolean);
       const numVids = vids.map((g) => getNumericShopifyId(g)).filter(Boolean);
-      const dbVars = await prisma.variant.findMany({
+      dbVars = await prisma.variant.findMany({
         where: { OR: [{ id: { in: vids } }, { id: { in: numVids } }] },
         include: { product: { select: { productMetafields: true } } },
       });
@@ -526,7 +530,19 @@ async function createPartialCodOrder({
     } catch (e) {}
   }
 
-  const lineItems = rawCartItems.map((rawItem) => {
+  let itemsWithStores = rawCartItems;
+  try {
+    itemsWithStores = await attachFulfilmentStores(rawCartItems, {
+      shippingAddress,
+      selectedStore,
+      deliveryType,
+      dbVariants: dbVars,
+    });
+  } catch (storeErr) {
+    console.warn("[Partial COD] Failed to resolve fulfilment stores:", storeErr?.message || storeErr);
+  }
+
+  const lineItems = itemsWithStores.map((rawItem) => {
     const normVid = normalizeVariantId(rawItem.variantId);
     const numVid = getNumericShopifyId(rawItem.variantId);
     const item = {
@@ -751,7 +767,7 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
   });
 
   // Recalculate true subtotal with validated prices and enrich product metadata from DB
-  const validatedItems = cart.items.map(item => {
+  let validatedItems = cart.items.map(item => {
     let price = Number(item.price || 0);
     const originalValue = Number(item.originalPrice || item.comparePrice || item.giftWorthValue || 0);
 
@@ -825,6 +841,19 @@ async function prepareDraftOrder(request, body, { gatewayTag = "Razorpay" } = {}
       collectionIds: [...new Set(collectionIds)],
     };
   });
+
+  // Stamp `_Store Code` and `_Store Name` on in-stock (RTS) line items to match website orders
+  // and trigger store inventory reservations when Shopify completes the order.
+  try {
+    validatedItems = await attachFulfilmentStores(validatedItems, {
+      shippingAddress,
+      selectedStore: body?.selectedStore || null,
+      deliveryType: body?.deliveryType || "",
+      dbVariants,
+    });
+  } catch (storeErr) {
+    console.warn("[Checkout] Failed to resolve fulfilment stores:", storeErr?.message || storeErr);
+  }
 
   const subtotalBeforeDiscount = validatedItems
     .filter(item => !item.isFreeGift)
@@ -1161,6 +1190,8 @@ async function finalizePaidOrder({
       customer: body?.customer,
       shippingAddress: body?.shippingAddress,
       billingAddress: body?.billingAddress || body?.shippingAddress,
+      selectedStore: body?.selectedStore || null,
+      deliveryType: body?.deliveryType || "",
       razorpayOrderId,
       razorpayPaymentId,
       appliedCoupon: body?.appliedCoupon,
@@ -2295,6 +2326,8 @@ export default async function checkoutRoutes(fastify) {
               customer: body?.customer || null,
               shippingAddress: body?.shippingAddress || null,
               billingAddress: body?.billingAddress || null,
+              deliveryType: body?.deliveryType || "",
+              selectedStore: body?.selectedStore || null,
               appliedCoupon: body?.appliedCoupon || null,
               nectorPoints: body?.nectorPoints || null,
               orderSource: body?.orderSource || body?.order_source || null,
@@ -2322,6 +2355,8 @@ export default async function checkoutRoutes(fastify) {
               customer: body?.customer || null,
               shippingAddress: body?.shippingAddress || null,
               billingAddress: body?.billingAddress || null,
+              deliveryType: body?.deliveryType || "",
+              selectedStore: body?.selectedStore || null,
               appliedCoupon: body?.appliedCoupon || null,
               nectorPoints: body?.nectorPoints || null,
               orderSource: body?.orderSource || body?.order_source || null,
@@ -2546,6 +2581,8 @@ export default async function checkoutRoutes(fastify) {
               customer: body.customer || null,
               shippingAddress: body.shippingAddress || null,
               billingAddress: body.billingAddress || null,
+              deliveryType: body.deliveryType || "",
+              selectedStore: body.selectedStore || null,
               appliedCoupon: body.appliedCoupon || null,
               nectorPoints: body.nectorPoints || null,
               orderSource: body.orderSource || body.order_source || null,

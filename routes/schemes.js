@@ -1,11 +1,21 @@
 import crypto from "crypto";
 import { prisma } from "../utils/prisma.js";
 
-const ORN_TOKEN_URL = "https://lucira.live.ornaverse.in/connect/token";
-const ORN_BASE_URL = "https://lucira.live.ornaverse.in";
+const ORN_TOKEN_URL = process.env.ORN_TOKEN_URL || "https://lucira.live.ornaverse.in/connect/token";
+const ORN_BASE_URL = ORN_TOKEN_URL.replace(/\/connect\/token\/?$/, "");
 
 let cachedToken = null;
 let tokenExpiry = 0;
+
+function cleanPhone(raw) {
+  if (!raw) return "";
+  const digits = String(raw).replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) return digits.slice(1);
+  if (digits.length === 10) return digits;
+  if (digits.length > 10) return digits.slice(-10);
+  return digits;
+}
 
 async function getToken() {
   if (cachedToken && Date.now() < tokenExpiry) return cachedToken;
@@ -13,7 +23,7 @@ async function getToken() {
   const body = new URLSearchParams({
     'grant_type': 'client_credentials',
     'client_id': process.env.ORN_CLIENT_ID,
-    'scope': 'profile email',
+    'scope': 'openid',
     'client_secret': process.env.ORN_SECRET,
     username: process.env.ORN_USERNAME,
     password: process.env.ORN_PASSWORD,
@@ -87,13 +97,37 @@ async function parseRazorpayResponse(response) {
 }
 
 export default async function schemesRoute(fastify) {
-  // Legacy List endpoint
+  // List all enrolled schemes (online + in-store) for a mobile number, matching website routes/schemes.js
   fastify.post("/", async (request, reply) => {
     try {
       const { mobile } = request.body || {};
-      if (!mobile || mobile.length < 10) return reply.status(400).send({ error: "Invalid mobile number" });
-      const data = await ornaverseFetch('/Services/POS/SchemeEnrollment/List', 'POST', { mobile });
-      return reply.send({ schemes: data.Entities || [] });
+      const cleanedMobile = cleanPhone(mobile);
+      if (!cleanedMobile || cleanedMobile.length < 10) {
+        return reply.status(400).send({ error: "Invalid mobile number" });
+      }
+
+      const data = await ornaverseFetch('/Services/POS/SchemeEnrollment/List', 'POST', { mobile: cleanedMobile });
+      let entities = data?.Entities || [];
+
+      // Fallback: if 0 entities found, retry with raw mobile or +91-prefixed mobile (historical/store records)
+      if (entities.length === 0) {
+        const candidates = [
+          mobile && String(mobile).trim() !== cleanedMobile ? String(mobile).trim() : null,
+          `+91${cleanedMobile}`,
+        ].filter(Boolean);
+
+        for (const candidate of candidates) {
+          try {
+            const fallbackData = await ornaverseFetch('/Services/POS/SchemeEnrollment/List', 'POST', { mobile: candidate });
+            if (Array.isArray(fallbackData?.Entities) && fallbackData.Entities.length > 0) {
+              entities = fallbackData.Entities;
+              break;
+            }
+          } catch (_e) {}
+        }
+      }
+
+      return reply.send({ schemes: entities });
     } catch (err) {
       fastify.log.error("Schemes API error:", err);
       return reply.status(500).send({ error: err.message });
@@ -105,7 +139,8 @@ export default async function schemesRoute(fastify) {
     try {
       const { mobile } = request.body || {};
       if (!mobile) return reply.code(400).send({ error: "Mobile number is required" });
-      const data = await ornaverseFetch('/Services/POS/Customer/GetCustomer', 'POST', { mobile });
+      const cleanedMobile = cleanPhone(mobile);
+      const data = await ornaverseFetch('/Services/POS/Customer/GetCustomer', 'POST', { mobile: cleanedMobile });
       return data;
     } catch (error) {
       return reply.code(error.status || 500).send({ error: error.message, details: error.details });
@@ -116,7 +151,7 @@ export default async function schemesRoute(fastify) {
   fastify.post('/customer/update', async (request, reply) => {
     try {
       const payload = request.body || {};
-      const mobile = payload.phone || payload.mobile;
+      const mobile = cleanPhone(payload.phone || payload.mobile);
 
       let existing = {};
       if (mobile) {
@@ -124,7 +159,35 @@ export default async function schemesRoute(fastify) {
         existing = getResponse.Entity || (getResponse.Entities && getResponse.Entities[0]) || getResponse || {};
       }
 
-      const partyId = parseInt(payload.party_id || existing.party_id || existing.Id || 0, 10);
+      const partyId = parseInt(payload.party_id || payload.id || existing.party_id || existing.Id || 0, 10);
+
+      // If customer does not exist in Ornaverse yet, create them via Create endpoint (matching website)
+      if (!partyId) {
+        const partyName = `${payload.first_name || ''} ${payload.last_name || ''}`.trim() || payload.party_name || "Customer";
+        const pinCode = payload.zip ? parseInt(payload.zip, 10) : (payload.pin_code ? parseInt(payload.pin_code, 10) : 400095);
+        const newEntity = {
+          party_name: partyName,
+          party_type: 9,
+          party_sub_type: 6,
+          phone: mobile,
+          mobile: mobile,
+          country_id: 101,
+          currency_id: 103,
+          email: payload.email || `${mobile}@lucira.internal`,
+          address: payload.address || "",
+          pin_code: pinCode,
+          company_id: 1,
+          tax_reg_type: 4,
+          is_disabled: false,
+        };
+        const created = await ornaverseFetch('/Services/POS/Customer/Create', 'POST', { Entity: newEntity });
+        const createdPartyId = created?.EntityId;
+        return {
+          ...created,
+          party_id: createdPartyId,
+          EntityId: createdPartyId,
+        };
+      }
       const partyName = `${payload.first_name || ''} ${payload.last_name || ''}`.trim() || existing.party_name || existing.PartyName || "Customer";
 
       const entity = {
@@ -205,7 +268,10 @@ export default async function schemesRoute(fastify) {
   fastify.post('/enrollments/create', async (request, reply) => {
     try {
       const body = request.body || {};
-      const data = await ornaverseFetch('/Services/POS/SchemeEnrollment/Create', 'POST', { Entity: body });
+      const entity = body.Entity ? { ...body.Entity } : { ...body };
+      if (entity.mobile) entity.mobile = cleanPhone(entity.mobile);
+      if (entity.phone) entity.phone = cleanPhone(entity.phone);
+      const data = await ornaverseFetch('/Services/POS/SchemeEnrollment/Create', 'POST', { Entity: entity });
       return data;
     } catch (error) {
       return reply.code(error.status || 500).send({ error: error.message, details: error.details });
@@ -232,7 +298,16 @@ export default async function schemesRoute(fastify) {
   fastify.post('/receipt/create', async (request, reply) => {
     try {
       const body = request.body || {};
-      const data = await ornaverseFetch('/Services/POS/SchemeReceipt/Create', 'POST', body);
+      const payload = { ...body };
+      if (payload.Entity) {
+        payload.Entity = { ...payload.Entity };
+        if (payload.Entity.mobile) payload.Entity.mobile = cleanPhone(payload.Entity.mobile);
+        if (payload.Entity.phone) payload.Entity.phone = cleanPhone(payload.Entity.phone);
+      } else {
+        if (payload.mobile) payload.mobile = cleanPhone(payload.mobile);
+        if (payload.phone) payload.phone = cleanPhone(payload.phone);
+      }
+      const data = await ornaverseFetch('/Services/POS/SchemeReceipt/Create', 'POST', payload);
       return data;
     } catch (error) {
       return reply.code(error.status || 500).send({ error: error.message, details: error.details });

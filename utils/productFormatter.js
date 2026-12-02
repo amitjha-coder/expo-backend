@@ -1,6 +1,8 @@
 export function formatProductForFrontend(node, is9KTCollection = false) {
   let selectedVariant = null;
-  let productVariants = node.variants || [];
+  let productVariants = (node.variants || []).filter(
+    (v) => v?.metafields?.published_on_storefront !== false
+  );
 
   if (is9KTCollection && productVariants.length > 0) {
     const nineKVariants = productVariants.filter(v => 
