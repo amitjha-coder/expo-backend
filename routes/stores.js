@@ -46,11 +46,20 @@ function normalizeLocationId(rawId, fallbackId) {
   return String(fallbackId || "");
 }
 
+function optimizeStoreImage(url) {
+  if (isBlank(url)) return "";
+  const str = String(url).trim();
+  if (str.includes("cdn.shopify.com") && !/[?&]width=/.test(str)) {
+    return `${str}${str.includes("?") ? "&" : "?"}width=900`;
+  }
+  return str;
+}
+
 // Mirrors lucira-website's mapDashboardStore: every value comes from the dashboard DB,
 // and a field left empty there stays empty.
 function mapDashboardStoreForApp(s) {
-  const gallery = Array.isArray(s.gallery) ? s.gallery.filter(Boolean) : [];
-  const image = pickFirst(s.banner_desktop, gallery[0], s.banner_mobile);
+  const gallery = Array.isArray(s.gallery) ? s.gallery.filter(Boolean).map(optimizeStoreImage) : [];
+  const image = optimizeStoreImage(pickFirst(s.banner_desktop, gallery[0], s.banner_mobile));
   const displayName = pickFirst(s.display_name, s.name);
   const status =
     s.status === "opening_soon" || s.status === "temporarily_closed"
