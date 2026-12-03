@@ -3,6 +3,7 @@ import { shopifyAdminFetch } from './shopifyAdminFetch.js';
 import { calculatePriceBreakup } from './priceEngine.js';
 import { fetchNectorReviews } from './nector.js';
 import { fetchWithRetry } from './helpers.js';
+import { invalidatePublishedVariantsCache } from './publishedVariants.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -56,12 +57,15 @@ export async function syncSingleProduct(shopifyId) {
     throw new Error(`Product not found in Shopify GraphQL for ID: ${shopifyId}`);
   }
 
-  // 1.5 Fetch Collection Handles from Storefront API because Admin API hides collections based on channel publication
+  // 1.5 Fetch Collection Handles & Published Variant IDs from Storefront API.
+  // Admin API hides channel collections and returns ALL variants (including unpublished ones),
+  // whereas Storefront API only returns variants published on the Online Store channel.
   let storefrontCollectionHandles = [];
+  let publishedVariantIdSet = null;
   try {
     const storeUrl = process.env.SHOPIFY_STORE || process.env.SHOPIFYSTORE;
     const token = process.env.STOREFRONT_TOKEN || process.env.SHOPIFY_STOREFRONT_TOKEN;
-    const sfQuery = `query { product(id: "${shopifyId}") { collections(first: 100) { edges { node { handle } } } } }`;
+    const sfQuery = `query { product(id: "${shopifyId}") { collections(first: 100) { edges { node { handle } } } variants(first: 250) { edges { node { id } } } } }`;
     const res = await fetch(`https://${storeUrl}/api/2024-10/graphql.json`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-Shopify-Storefront-Access-Token": token },
       body: JSON.stringify({ query: sfQuery })
@@ -70,8 +74,15 @@ export async function syncSingleProduct(shopifyId) {
     if (sfJson?.data?.product?.collections?.edges) {
       storefrontCollectionHandles = sfJson.data.product.collections.edges.map(e => e.node.handle);
     }
+    if (Array.isArray(sfJson?.data?.product?.variants?.edges)) {
+      publishedVariantIdSet = new Set(
+        sfJson.data.product.variants.edges
+          .map((e) => String(e?.node?.id || "").split("/").pop())
+          .filter(Boolean)
+      );
+    }
   } catch(e) {
-    console.warn("[ShopifySync] Storefront API collections fetch failed for product:", e.message);
+    console.warn("[ShopifySync] Storefront API collections/variants fetch failed for product:", e.message);
   }
 
   // Fetch Media
@@ -157,7 +168,12 @@ export async function syncSingleProduct(shopifyId) {
   `;
 
   const variantDataResponse = await shopifyAdminFetch(variantQuery, { id: shopifyId });
-  const shopifyVariants = variantDataResponse?.product?.variants?.edges?.map(e => e.node) || [];
+  const rawShopifyVariants = variantDataResponse?.product?.variants?.edges?.map(e => e.node) || [];
+  // Keep only variants published on the Online Store channel (matching website PDP & cards).
+  const shopifyVariants =
+    publishedVariantIdSet instanceof Set && publishedVariantIdSet.size > 0
+      ? rawShopifyVariants.filter((v) => publishedVariantIdSet.has(String(v?.id || "").split("/").pop()))
+      : rawShopifyVariants;
 
   // Fetch Shop-level Gold Rates for price calculation
   const shopQuery = `{ shop { metal_prices: metafield(namespace: "DI-GoldPrice", key: "metal_prices") { value } stone_pricing: metafield(namespace: "DI-GoldPrice", key: "stone_pricing") { value } } }`;
@@ -375,6 +391,8 @@ export async function syncSingleProduct(shopifyId) {
     update: updateData,
     create: createData
   });
+
+  invalidatePublishedVariantsCache(p.handle);
 
   return mappedProduct;
 }

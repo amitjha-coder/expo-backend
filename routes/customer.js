@@ -9,7 +9,7 @@ import {
   resolveOrderStageStatus,
   resolveOrderTrackingInfo,
 } from "../utils/orderStatusHelper.js";
-import { findInvoiceForOrder, findInvoicesForOrders, getOrderSpecs } from "../utils/ornaverseInvoice.js";
+import { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } from "../utils/ornaverseInvoice.js";
 
 const ADDRESS_FIELDS = `
   id
@@ -865,6 +865,91 @@ export default async function customerRoutes(fastify) {
     } catch (err) {
       fastify.log.error("[Backend /customer/orders/:id] Fetch failed:", err);
       return reply.code(500).send({ error: "Failed to fetch order details" });
+    }
+  });
+
+  // GET /api/customer/orders/:id/invoice
+  // Streams the OrnaVerse invoice PDF ("New Invoice Format") for this order, matching website.
+  fastify.get("/orders/:id/invoice", async (request, reply) => {
+    try {
+      if (!request.customerId && !request.customerAccessToken) {
+        return reply.status(401).send({ error: "Unauthorized" });
+      }
+
+      let rawCustomerId;
+      try {
+        rawCustomerId = request.customerId || await getCustomerId(request.customerAccessToken);
+      } catch (err) {
+        if (err.message && err.message.includes("unauthenticated_read_customers")) {
+          return reply.status(401).send({ error: "Storefront token lacks required scopes. Re-login required." });
+        }
+        throw err;
+      }
+
+      const customerId = rawCustomerId ? rawCustomerId.split("?")[0] : null;
+      if (!customerId) return reply.status(404).send({ error: "Customer not found" });
+
+      const numericCustomerId = customerId.split("/").pop();
+      const { id } = request.params;
+
+      let customerEmail = null;
+      let customerPhone = null;
+      try {
+        const { data: adminCustomer } = await shopifyAdminRestFetch(`customers/${numericCustomerId}.json`, {});
+        customerEmail = adminCustomer?.customer?.email;
+        customerPhone = adminCustomer?.customer?.phone;
+      } catch (e) {
+        fastify.log.warn("[Backend /customer/orders/:id/invoice] Failed to fetch customer details", e?.message || e);
+      }
+
+      let orderRaw = null;
+      try {
+        const { data } = await shopifyAdminRestFetch(`orders/${id}.json`, {});
+        orderRaw = data?.order;
+      } catch (_fetchErr) {
+        try {
+          const { data } = await shopifyAdminRestFetch(`orders.json?name=${encodeURIComponent("#" + id)}&status=any`, {});
+          orderRaw = data?.orders?.[0];
+        } catch (fallbackErr) {
+          fastify.log.warn("[Backend /customer/orders/:id/invoice] Order fallback search failed:", fallbackErr?.message || fallbackErr);
+        }
+      }
+
+      if (!orderRaw) {
+        return reply.code(404).send({ error: "Order not found" });
+      }
+
+      const orderEmail = orderRaw.email || orderRaw.contact_email;
+      const orderPhone = orderRaw.phone;
+      const isOwner =
+        (orderRaw.customer?.id?.toString() === numericCustomerId) ||
+        (orderEmail && customerEmail && orderEmail.toLowerCase() === customerEmail.toLowerCase()) ||
+        (orderPhone && customerPhone && orderPhone.replace(/\D/g, "") === customerPhone.replace(/\D/g, ""));
+
+      if (!isOwner) {
+        return reply.code(404).send({ error: "Order not found" });
+      }
+      if (orderRaw.cancelled_at) {
+        return reply.code(404).send({ error: "Invoice is not available for a cancelled order" });
+      }
+
+      const invoice = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
+      if (!invoice) {
+        return reply.code(404).send({ error: "Invoice is not available for this order yet" });
+      }
+
+      const pdf = await renderInvoicePdf(invoice.transactionId, invoice.source);
+      const safeName = String(invoice.documentNo || `order-${orderRaw.order_number}`).replace(/[^A-Za-z0-9._-]/g, "_");
+
+      return reply
+        .header("Content-Type", "application/pdf")
+        .header("Content-Disposition", `attachment; filename="Lucira-Invoice-${safeName}.pdf"`)
+        .header("Access-Control-Expose-Headers", "Content-Disposition")
+        .header("Cache-Control", "private, no-store")
+        .send(pdf);
+    } catch (err) {
+      fastify.log.error("[Backend /customer/orders/:id/invoice] Failed:", err);
+      return reply.code(502).send({ error: "Could not generate the invoice right now. Please try again shortly." });
     }
   });
 

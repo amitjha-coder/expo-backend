@@ -1,5 +1,6 @@
 import { prisma } from "../utils/prisma.js";
 import { formatProductForFrontend } from "../utils/productFormatter.js";
+import { filterPublishedVariants } from "../utils/publishedVariants.js";
 
 export default async function productRoute(fastify) {
   const getMediaArray = (media) => {
@@ -357,11 +358,13 @@ export default async function productRoute(fastify) {
         return reply.status(404).send({ error: "Product not found" });
       }
 
+      const publishedVariants = await filterPublishedVariants(product.variants || [], product.handle);
+
       return reply.send({
         id: product.id,
         shopifyId: product.shopifyId,
         handle: product.handle,
-        variants: product.variants || []
+        variants: publishedVariants
       });
     } catch (error) {
       fastify.log.error(error);
@@ -439,8 +442,11 @@ export default async function productRoute(fastify) {
         return reply.status(404).send({ error: "Product not found" });
       }
 
-      const { complementaryProducts } = await fetchRelatedProducts(product);
-      const leanProduct = mapLeanProduct(product, complementaryProducts);
+      const publishedVariants = await filterPublishedVariants(product.variants || [], product.handle);
+      const filteredProduct = { ...product, variants: publishedVariants };
+
+      const { complementaryProducts } = await fetchRelatedProducts(filteredProduct);
+      const leanProduct = mapLeanProduct(filteredProduct, complementaryProducts);
 
       const goldCoinSetting = await prisma.setting.findUnique({ where: { key: "gold_coin_offer" } });
       const goldCoinEnabled = goldCoinSetting?.value?.enabled || false;
