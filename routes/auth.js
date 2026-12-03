@@ -24,23 +24,42 @@ export default async function authRoutes(fastify) {
       }
 
       const generatedOtp = Math.floor(1000 + Math.random() * 9000).toString();
+      const cleanAppHash = typeof appHash === "string" ? appHash.trim() : "";
 
-      const response = await fetch("https://control.msg91.com/api/v5/otp", {
+      // Use dedicated Android DLT template (with ##hash## / ##var1##) when configured and appHash is present;
+      // fall back to default template for iOS, Web, or until MSG91_ANDROID_TEMPLATE_ID is configured.
+      const templateId =
+        cleanAppHash && process.env.MSG91_ANDROID_TEMPLATE_ID
+          ? process.env.MSG91_ANDROID_TEMPLATE_ID.trim()
+          : process.env.MSG91_TEMPLATE_ID;
+
+      // MSG91 v5 SendOTP expects core routing params in the query string and
+      // custom DLT template variables (case-sensitive) in the JSON body.
+      const query = new URLSearchParams({
+        template_id: String(templateId || ""),
+        mobile: formattedMobile,
+        otp: generatedOtp,
+        otp_length: "4",
+        otp_expiry: "5",
+        realTimeResponse: "1",
+      });
+
+      const templateVars = cleanAppHash
+        ? {
+            hash: cleanAppHash,
+            var: cleanAppHash,
+            var1: cleanAppHash,
+            AppHash: cleanAppHash,
+          }
+        : {};
+
+      const response = await fetch(`https://control.msg91.com/api/v5/otp?${query.toString()}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           authkey: process.env.MSG91_AUTH_KEY,
         },
-        body: JSON.stringify({
-          mobile: formattedMobile,
-          template_id: process.env.MSG91_TEMPLATE_ID,
-          otp: generatedOtp, // Manually enforce 4 digits
-          otp_length: 4, 
-          otp_expiry: 5,
-          realTimeResponse: 1,
-          var: appHash,
-          hash: appHash
-        }),
+        body: JSON.stringify(templateVars),
       });
 
       const result = await response.json();
