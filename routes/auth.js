@@ -28,10 +28,10 @@ export default async function authRoutes(fastify) {
 
       // Use dedicated Android DLT template (with ##hash## / ##var1##) when configured and appHash is present;
       // fall back to default template for iOS, Web, or until MSG91_ANDROID_TEMPLATE_ID is configured.
-      const templateId =
-        cleanAppHash && process.env.MSG91_ANDROID_TEMPLATE_ID
-          ? process.env.MSG91_ANDROID_TEMPLATE_ID.trim()
-          : process.env.MSG91_TEMPLATE_ID;
+      const usingAndroidHashTemplate = Boolean(cleanAppHash && process.env.MSG91_ANDROID_TEMPLATE_ID?.trim());
+      const templateId = usingAndroidHashTemplate
+        ? process.env.MSG91_ANDROID_TEMPLATE_ID.trim()
+        : process.env.MSG91_TEMPLATE_ID;
 
       // MSG91 v5 SendOTP expects core routing params in the query string and
       // custom DLT template variables (case-sensitive) in the JSON body.
@@ -64,7 +64,10 @@ export default async function authRoutes(fastify) {
 
       const result = await response.json();
       if (result.type === "success") {
-        return reply.send({ type: "success" });
+        return reply.send({
+          type: "success",
+          smsMode: usingAndroidHashTemplate ? "retriever" : "user_consent",
+        });
       }
 
       return reply.status(400).send(result);
