@@ -6,6 +6,8 @@ import { zohoSyncState, runZohoCustomerSync } from "../utils/zohoCustomerSync.js
 import {
   getOrderStatusDb,
   getClickPostTrackingUrl,
+  extractCpIdFromUrl,
+  isDeliveredText,
   resolveOrderStageStatus,
   resolveOrderTrackingInfo,
 } from "../utils/orderStatusHelper.js";
@@ -637,6 +639,10 @@ export default async function customerRoutes(fastify) {
         const orderNumStr = String(order.order_number || order.name || "").replace(/^[#\s]+/, "").trim();
         const customStatus = customStatusesMap[orderNumStr] || null;
         const { finalStatus, customStatusText, isCancelled } = resolveOrderStageStatus(order, customStatus);
+        const effectiveReasonDesc =
+          finalStatus === "Delivered" && !isDeliveredText(customStatusText)
+            ? "Delivered"
+            : (customStatusText || null);
 
         return {
           id: order.admin_graphql_api_id,
@@ -646,7 +652,7 @@ export default async function customerRoutes(fastify) {
           processedAt: order.processed_at,
           status: finalStatus,
           customStatus,
-          reason_status_description: customStatusText || null,
+          reason_status_description: effectiveReasonDesc,
           erpStatus: customStatus?.reason_status_description || null,
           documentDate: customStatus?.documentDate || null,
           cancelledAt: order.cancelled_at || null,
@@ -800,6 +806,11 @@ export default async function customerRoutes(fastify) {
         }
       }
 
+      const effectiveReasonDesc =
+        finalStatus === "Delivered" && !isDeliveredText(stageResolved.customStatusText)
+          ? "Delivered"
+          : (stageResolved.customStatusText || null);
+
       const order = {
         id: orderRaw.admin_graphql_api_id,
         orderNumber: orderNumStr || orderRaw.name,
@@ -809,7 +820,7 @@ export default async function customerRoutes(fastify) {
         cancelReason: orderRaw.cancel_reason || null,
         status: finalStatus,
         customStatus: customStatus || null,
-        reason_status_description: stageResolved.customStatusText || null,
+        reason_status_description: effectiveReasonDesc,
         erpStatus: customStatus?.reason_status_description || null,
         invoice,
         specs,
@@ -820,15 +831,24 @@ export default async function customerRoutes(fastify) {
         fulfillmentStatus: orderRaw.fulfillment_status || (stageResolved.isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
         fulfillments: (orderRaw.fulfillments || []).map((f) => {
           const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
-          const fulfillmentCpId = cpId || f.courier_partner_id || null;
+          const urlCpId =
+            extractCpIdFromUrl(f.tracking_url) ||
+            (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+          const fulfillmentCpId =
+            urlCpId ||
+            cpId ||
+            f.courier_partner_id ||
+            (String(f.tracking_company || "").toLowerCase().includes("sequel") ? (stageResolved.isReverse ? 165 : 29) : null);
           return {
             id: f.id,
             status: f.status,
+            shipmentStatus: f.shipment_status || null,
+            updatedAt: f.updated_at || null,
             trackingCompany: f.tracking_company,
             trackingNumber: f.tracking_number,
             trackingNumbers: f.tracking_numbers || (f.tracking_number ? [f.tracking_number] : []),
-            trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId) : f.tracking_url,
-            trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : [])),
+            trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId, stageResolved.isReverse) : f.tracking_url,
+            trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId, stageResolved.isReverse)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : [])),
           };
         }),
         financialStatus: orderRaw.financial_status || 'PENDING',

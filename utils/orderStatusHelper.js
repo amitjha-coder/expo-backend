@@ -25,6 +25,26 @@ export const KNOWN_ORDER_WAYBILLS = {
   "2962": { waybill: "58171190000", cpId: null, courierName: "Bluedart", isReverse: false, status: "Order Placed" },
 };
 
+export function isDeliveredText(val) {
+  const s = String(val || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!s) return false;
+  if (/undeliver|notdeliver|deliveryfail|faileddeliver|deliveryattempt|attempteddeliver|outfordeliver|rto/.test(s)) return false;
+  return s === "delivered" || s.startsWith("delivered") || s.startsWith("shipmentdelivered") || s.includes("successfullydelivered");
+}
+
+export function extractCpIdFromUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(String(url));
+    const v = u.searchParams.get("cp_id") || u.searchParams.get("cpId");
+    if (v && /^\d+$/.test(v.trim())) return Number(v.trim());
+  } catch (_) {
+    const m = String(url).match(/[?&]cp_?id=(\d+)/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
 export function getClickPostTrackingUrl(waybill, cpId, isReverse = false, ref = null) {
   const path = isReverse ? "/en/reverse" : "/en";
   const cpParam = cpId ? `&cp_id=${encodeURIComponent(cpId)}` : "";
@@ -68,31 +88,64 @@ export function resolveOrderStageStatus(orderRaw, customStatus) {
   );
   const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
 
+  const hasFulfillmentWaybill = Boolean(
+    orderRaw?.fulfillments &&
+      orderRaw.fulfillments.some((f) => f.tracking_number || (f.tracking_numbers && f.tracking_numbers.length > 0))
+  );
+  const hasCourierTracking = Boolean(
+    hasFulfillmentWaybill ||
+      customStatus?.clickpost_waybill ||
+      customStatus?.waybill ||
+      customStatus?.awb ||
+      customStatus?.clickpost_status_bucket != null ||
+      customStatus?.clickpost_latest_status
+  );
+  const hasShopifyDelivered = Boolean(
+    orderRaw?.fulfillments &&
+      orderRaw.fulfillments.some((f) => String(f.shipment_status || "").toLowerCase() === "delivered")
+  );
+  const hasShopifyOutForDelivery = Boolean(
+    orderRaw?.fulfillments &&
+      orderRaw.fulfillments.some((f) => String(f.shipment_status || "").toLowerCase() === "out_for_delivery")
+  );
+  const hasShopifyInTransit = Boolean(
+    orderRaw?.fulfillments &&
+      orderRaw.fulfillments.some((f) => String(f.shipment_status || "").toLowerCase() === "in_transit")
+  );
+
   let finalStatus = "Processing";
   if (isCancelled) {
     finalStatus = "Cancelled";
   } else if (isReverse) {
     finalStatus = customStatusText || "Return In Transit";
   } else if (
-    customStatus?.clickpost_status_bucket === 6 ||
+    Number(customStatus?.clickpost_status_bucket) === 6 ||
     customStatus?.status === "Delivered" ||
-    (normCustom.includes("deliver") && !normCustom.includes("outfordelivery")) ||
-    orderRaw?.fulfillment_status === "fulfilled" ||
-    (orderRaw?.fulfillments && orderRaw.fulfillments.some((f) => String(f.shipment_status || "").toLowerCase() === "delivered"))
+    isDeliveredText(customStatusText) ||
+    hasShopifyDelivered ||
+    (orderRaw?.fulfillment_status === "fulfilled" && !hasCourierTracking)
   ) {
     finalStatus = "Delivered";
   } else if (
-    customStatus?.clickpost_status_bucket === 4 ||
+    Number(customStatus?.clickpost_status_bucket) === 4 ||
     normCustom.includes("outfordelivery") ||
-    normCustom.includes("outfordeliver")
+    normCustom.includes("outfordeliver") ||
+    hasShopifyOutForDelivery
   ) {
     finalStatus = "Out For Delivery";
   } else if (
-    customStatus?.clickpost_status_bucket === 3 ||
+    Number(customStatus?.clickpost_status_bucket) === 3 ||
     normCustom.includes("intransit") ||
-    normCustom === "transit"
+    normCustom === "transit" ||
+    hasShopifyInTransit
   ) {
     finalStatus = "In Transit";
+  } else if (
+    Number(customStatus?.clickpost_status_bucket) === 2 ||
+    (orderRaw?.fulfillment_status === "fulfilled" && hasCourierTracking) ||
+    hasFulfillmentWaybill
+  ) {
+    finalStatus = "Dispatch";
   } else if (normCustom === "pogenerated" || normCustom === "inprogress") {
     finalStatus = "Processing";
   } else if (invoiceDispatchStage) {
@@ -107,21 +160,31 @@ export function resolveOrderStageStatus(orderRaw, customStatus) {
 export function resolveOrderTrackingInfo(orderRaw, customStatus, orderNumStr, initialStatus, isReverse = false) {
   let finalStatus = initialStatus;
   let trackingInfo = null;
-  const cpId =
+  const rawCachedCpId =
     customStatus?.reverse_courier_partner_id ||
     customStatus?.clickpost_courier_partner_id ||
     customStatus?.cp_id ||
     customStatus?.courier_partner_id ||
-    (isReverse ? 165 : null);
+    null;
+  const isPoisonedForwardCpId = !isReverse && Number(rawCachedCpId) === 165 && !customStatus?.clickpost_latest_status;
+  const cpId = (!isPoisonedForwardCpId ? rawCachedCpId : null) || (isReverse ? 165 : null);
 
   if (orderRaw?.fulfillments && orderRaw.fulfillments.length > 0) {
     const f = orderRaw.fulfillments[0];
     const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
-    const fulfillmentCpId = cpId || f.courier_partner_id || null;
+    const urlCpId =
+      extractCpIdFromUrl(f.tracking_url) ||
+      (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+    const fulfillmentCpId =
+      urlCpId ||
+      cpId ||
+      f.courier_partner_id ||
+      (String(f.tracking_company || "").toLowerCase().includes("sequel") ? (isReverse ? 165 : 29) : null);
     trackingInfo = {
       waybill: wb,
       courier: f.tracking_company || customStatus?.courier_name || "Bluedart",
-      trackingUrl: getClickPostTrackingUrl(wb, fulfillmentCpId),
+      cp_id: fulfillmentCpId,
+      trackingUrl: getClickPostTrackingUrl(wb, fulfillmentCpId, isReverse),
       status: f.shipment_status || "",
     };
   }
@@ -140,15 +203,18 @@ export function resolveOrderTrackingInfo(orderRaw, customStatus, orderNumStr, in
       customStatus.waybill ||
       customStatus.awb ||
       customStatus.awbNo;
+    const resolvedCourier =
+      customStatus.reverse_courier_name ||
+      customStatus.courier ||
+      customStatus.carrier ||
+      customStatus.courier_name ||
+      (isReverse ? "Sequel Reverse" : "Bluedart");
+    const safeCpId = cpId || (resolvedCourier.toLowerCase().includes("sequel") ? (isReverse ? 165 : 29) : null);
     trackingInfo = {
       waybill: wb,
-      courier:
-        customStatus.reverse_courier_name ||
-        customStatus.courier ||
-        customStatus.carrier ||
-        customStatus.courier_name ||
-        (isReverse ? "Sequel Reverse" : "Bluedart"),
-      trackingUrl: customStatus.clickpost_tracking_url || getClickPostTrackingUrl(wb, cpId, isReverse),
+      courier: resolvedCourier,
+      cp_id: safeCpId,
+      trackingUrl: (!isPoisonedForwardCpId && customStatus.clickpost_tracking_url) || getClickPostTrackingUrl(wb, safeCpId, isReverse),
       status: customStatus.status || customStatus.shipment_status || (isReverse ? "In Transit" : ""),
       isReverse,
       is_rvp: isReverse,

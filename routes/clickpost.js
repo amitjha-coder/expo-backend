@@ -33,9 +33,38 @@ async function getOrderStatusDb() {
   }
 }
 
-const CLICKPOST_USERNAME = process.env.CLICKPOST_USERNAME || '';
-const CLICKPOST_KEY = process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '';
-const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
+// ClickPost status bucket 6 = Delivered. A description alone only counts when it
+// really says delivered — "Undelivered", "Delivery Failed", "Delivery Attempted"
+// and "Out For Delivery" all contain "deliver" but are NOT delivered.
+function isDeliveredScan(bucket, desc) {
+  if (Number(bucket) === 6) return true;
+  const s = String(desc || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!s) return false;
+  if (/undeliver|notdeliver|deliveryfail|faileddeliver|deliveryattempt|attempteddeliver|outfordeliver|rto/.test(s)) return false;
+  return s === 'delivered' || s.startsWith('delivered') || s.startsWith('shipmentdelivered') || s.includes('successfullydelivered');
+}
+
+function extractCpIdFromUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(String(url));
+    const v = u.searchParams.get('cp_id') || u.searchParams.get('cpId');
+    if (v && /^\d+$/.test(v.trim())) return Number(v.trim());
+  } catch (_) {
+    const m = String(url).match(/[?&]cp_?id=(\d+)/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+// Read ClickPost credentials lazily so ESM import hoisting never reads empty env vars before dotenv loads.
+function getClickpostCreds() {
+  return {
+    username: process.env.CLICKPOST_USERNAME || '',
+    key: process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '',
+    securityKey: process.env.CLICKPOST_SECURITY_KEY || '',
+  };
+}
 
 function buildClickPostTrackingUrl(waybill, cpId, isReverse = false, ref = null) {
   const path = isReverse ? '/en/reverse' : '/en';
@@ -164,55 +193,100 @@ export default async function clickpostRoutes(fastify) {
 
         customStatus = await db.collection('order_statuses').findOne({ $or: queryCriteria });
         if (customStatus) {
-          waybill = waybill || customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.tracking_number || customStatus.tracking_no || customStatus.awbNo;
-          cpId = cpId || customStatus.reverse_courier_partner_id || customStatus.clickpost_courier_partner_id || customStatus.courier_partner_id || customStatus.cp_id;
-          courierName = courierName || customStatus.reverse_courier_name || customStatus.courier_name || customStatus.courier || customStatus.carrier;
-          trackingUrl = trackingUrl || customStatus.tracking_url || customStatus.clickpost_tracking_url;
           if (customStatus.is_rvp || customStatus.isReverse || /rvp$/i.test(customStatus.orderNumber || '') || /rvp$/i.test(customStatus.reference_number || '')) {
             isReverse = true;
           }
-        }
-      }
-
-      // 3. If waybill still not found, check Shopify fulfillments
-      if (!waybill && orderRaw?.fulfillments?.length > 0) {
-        for (const f of orderRaw.fulfillments) {
-          if (f.tracking_number) {
-            waybill = f.tracking_number;
-            courierName = courierName || f.tracking_company || 'Sequel';
-            trackingUrl = trackingUrl || f.tracking_url;
-            break;
+          waybill = waybill || customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.tracking_number || customStatus.tracking_no || customStatus.awbNo;
+          const cachedCpId = customStatus.reverse_courier_partner_id || customStatus.clickpost_courier_partner_id || customStatus.courier_partner_id || customStatus.cp_id;
+          // Ignore legacy poisoned cp_id=165 (Sequel Reverse) on forward orders that have no live ClickPost status
+          const isPoisonedForwardCpId = !isReverse && Number(cachedCpId) === 165 && !customStatus.clickpost_latest_status;
+          if (!isPoisonedForwardCpId) {
+            cpId = cpId || cachedCpId;
+          }
+          courierName = courierName || customStatus.reverse_courier_name || customStatus.courier_name || customStatus.courier || customStatus.carrier;
+          const cachedUrl = customStatus.tracking_url || customStatus.clickpost_tracking_url;
+          if (!isPoisonedForwardCpId) {
+            trackingUrl = trackingUrl || cachedUrl;
           }
         }
       }
 
+      // 3. Check Shopify fulfillments for waybill, courier name, and cp_id in tracking_url
+      let shopifyCpId = null;
+      if (orderRaw?.fulfillments?.length > 0) {
+        for (const f of orderRaw.fulfillments) {
+          const urlCpId = extractCpIdFromUrl(f.tracking_url) ||
+            (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+          if (urlCpId && !shopifyCpId) shopifyCpId = urlCpId;
+          if (!waybill && f.tracking_number) {
+            waybill = f.tracking_number;
+            courierName = courierName || f.tracking_company || 'Sequel';
+            trackingUrl = trackingUrl || f.tracking_url;
+          } else if (waybill && f.tracking_number && String(f.tracking_number) === String(waybill)) {
+            courierName = courierName || f.tracking_company || null;
+            if (urlCpId) shopifyCpId = urlCpId;
+          }
+        }
+      }
+
+      // Prefer cp_id from Shopify tracking_url when cpId is missing or poisoned (165 on a forward shipment)
+      if (shopifyCpId && (!cpId || (!isReverse && Number(cpId) === 165))) {
+        cpId = shopifyCpId;
+      }
+
+      // Default Sequel cp_id: 29 for forward Sequel, 165 ONLY for Sequel Reverse
+      if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
+        cpId = isReverse ? 165 : 29;
+      }
+
+      const { username: CLICKPOST_USERNAME, key: CLICKPOST_KEY } = getClickpostCreds();
       let trackingResult = null;
 
-      // 4. Query ClickPost Track API (first by waybill if known, then by reference_number)
-      if (CLICKPOST_USERNAME && CLICKPOST_KEY) {
-        // Step A: By waybill
-        if (waybill && !trackingResult) {
+      // Helper to query ClickPost by waybill with cp_id candidates (self-heals wrong cp_id)
+      const fetchByWaybill = async (wb) => {
+        const candidates = [];
+        if (shopifyCpId) candidates.push(Number(shopifyCpId));
+        if (cpId && !candidates.includes(Number(cpId))) candidates.push(Number(cpId));
+        if (courierName && courierName.toLowerCase().includes('sequel')) {
+          const primarySequel = isReverse ? 165 : 29;
+          const altSequel = isReverse ? 29 : 165;
+          if (!candidates.includes(primarySequel)) candidates.push(primarySequel);
+          if (!candidates.includes(altSequel)) candidates.push(altSequel);
+        }
+        if (candidates.length === 0) candidates.push(null);
+
+        for (const candidateCpId of candidates) {
           try {
-            let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(waybill)}`;
-            if (cpId) trackApiUrl += `&cp_id=${encodeURIComponent(cpId)}`;
+            let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(wb)}`;
+            if (candidateCpId) trackApiUrl += `&cp_id=${encodeURIComponent(candidateCpId)}`;
             const cpResponse = await fetch(trackApiUrl);
             const cpData = await cpResponse.json();
-            if (cpResponse.ok && cpData?.meta?.success) {
-              const resultObj = cpData.result?.[waybill] || cpData.result?.[String(waybill)] || cpData.result?.[Object.keys(cpData.result || {})[0]];
-              if (resultObj) {
-                trackingResult = resultObj;
+            if (cpResponse.ok && cpData?.meta?.success && cpData.result) {
+              const resultObj = cpData.result[wb] || cpData.result[String(wb)] || cpData.result[Object.keys(cpData.result)[0]];
+              if (resultObj && (resultObj.latest_status || resultObj.scans?.length || resultObj.additional)) {
+                if (candidateCpId) cpId = candidateCpId;
                 if (resultObj.courier_name && !courierName) courierName = resultObj.courier_name;
                 if (resultObj.additional?.courier_partner_name && !courierName) courierName = resultObj.additional.courier_partner_name;
                 if (resultObj.additional?.is_rvp) isReverse = true;
-                if (resultObj.additional?.courier_partner_id) cpId = cpId || resultObj.additional.courier_partner_id;
+                if (resultObj.additional?.courier_partner_id) cpId = resultObj.additional.courier_partner_id;
                 if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
                   trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
                 }
+                return resultObj;
               }
             }
           } catch (wbErr) {
             console.warn('[Clickpost] Waybill query error:', wbErr.message);
           }
+        }
+        return null;
+      };
+
+      // 4. Query ClickPost Track API (first by waybill if known, then by reference_number)
+      if (CLICKPOST_USERNAME && CLICKPOST_KEY) {
+        // Step A: By waybill
+        if (waybill && !trackingResult) {
+          trackingResult = await fetchByWaybill(waybill);
         }
 
         // Step B: By reference_number
@@ -269,38 +343,12 @@ export default async function clickpostRoutes(fastify) {
         courierName = courierName || 'Bluedart';
       }
 
-      // If waybill is known (e.g. from ClickPost reference lookup or Mongo), but trackingResult not yet fetched
+      // If waybill is known (e.g. from ClickPost reference lookup or KNOWN_ORDER_WAYBILLS), but trackingResult not yet fetched
       if (waybill && !trackingResult && CLICKPOST_USERNAME && CLICKPOST_KEY) {
-        try {
-          if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
-            cpId = 165;
-          }
-          let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(waybill)}`;
-          if (cpId) {
-            trackApiUrl += `&cp_id=${encodeURIComponent(cpId)}`;
-          }
-
-          const cpResponse = await fetch(trackApiUrl);
-          const cpData = await cpResponse.json();
-
-          if (cpResponse.ok && cpData?.meta?.success) {
-            const resultObj = cpData.result?.[waybill] || cpData.result?.[String(waybill)] || cpData.result?.[Object.keys(cpData.result || {})[0]];
-            if (resultObj) {
-              trackingResult = resultObj;
-              if (resultObj.courier_name && !courierName) {
-                courierName = resultObj.courier_name;
-              }
-              if (resultObj.additional?.is_rvp) {
-                isReverse = true;
-              }
-              if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
-                trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
-              }
-            }
-          }
-        } catch (fetchErr) {
-          console.warn('[Clickpost] Error fetching live tracking from Clickpost API:', fetchErr.message);
+        if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
+          cpId = isReverse ? 165 : 29;
         }
+        trackingResult = await fetchByWaybill(waybill);
       }
 
       if (!waybill && !trackingResult) {
@@ -328,17 +376,20 @@ export default async function clickpostRoutes(fastify) {
           const latestStatusObj = trackingResult?.latest_status || null;
           const liveBucket = latestStatusObj?.clickpost_status_bucket;
           const liveDesc = String(latestStatusObj?.clickpost_status_description || latestStatusObj?.status || '');
-          const isLiveDelivered = liveBucket === 6 || (liveDesc.toLowerCase().includes('deliver') && !liveDesc.toLowerCase().includes('outfordelivery'));
+          const isLiveDelivered = isDeliveredScan(liveBucket, liveDesc);
+          const isLiveCancelled = Number(liveBucket) === 8 || /\bcancell?ed\b/i.test(liveDesc) || /\bcancell?ed\b/i.test(String(latestStatusObj?.status || ''));
           const liveStatusVal = isLiveDelivered
             ? 'Delivered'
-            : (liveBucket === 4 || liveDesc.toLowerCase().includes('outfordelivery')
+            : (Number(liveBucket) === 4 || liveDesc.toLowerCase().replace(/[^a-z]/g, '').includes('outfordelivery')
                 ? 'OutForDelivery'
-                : (liveBucket === 3 || liveDesc.toLowerCase().includes('transit')
+                : (Number(liveBucket) === 3 || liveDesc.toLowerCase().includes('transit')
                     ? 'InTransit'
                     : (isReverse ? 'In Transit' : (latestStatusObj?.status || 'Dispatched'))));
           const liveDescVal = isLiveDelivered
             ? (latestStatusObj?.remark || 'Shipment successfully delivered')
             : (latestStatusObj?.remark || liveDesc || (isReverse ? 'In Transit' : 'Processing'));
+
+          const safeForwardCpId = (!isReverse && Number(cpId) === 165) ? 29 : (cpId || 29);
 
           await db.collection('order_statuses').updateOne(
             {
@@ -369,7 +420,8 @@ export default async function clickpostRoutes(fastify) {
                   clickpost_waybill: waybill,
                   waybill: waybill,
                   courier_name: courierName || 'Sequel',
-                  courier_partner_id: cpId || 29,
+                  courier_partner_id: safeForwardCpId,
+                  clickpost_courier_partner_id: safeForwardCpId,
                   is_rvp: false,
                   isReverse: false,
                   reference_number: referenceNumber || effectiveOrderNum
@@ -378,8 +430,11 @@ export default async function clickpostRoutes(fastify) {
                   clickpost_latest_status: latestStatusObj,
                   clickpost_status_bucket: liveBucket,
                   clickpost_status_description: liveDesc,
-                  status: liveStatusVal,
-                  reason_status_description: liveDescVal
+                  // Never let a cancelled courier AWB/shipment mark the Shopify order as Cancelled
+                  ...(!isLiveCancelled ? {
+                    status: liveStatusVal,
+                    reason_status_description: liveDescVal
+                  } : {})
                 } : {}),
                 clickpost_tracking_url: finalClickpostUrl,
                 updatedAt: new Date()
