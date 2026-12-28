@@ -25,6 +25,11 @@ export const KNOWN_ORDER_WAYBILLS = {
   "2962": { waybill: "58171190000", cpId: null, courierName: "Bluedart", isReverse: false, status: "Order Placed" },
 };
 
+export function isCancelledStatusText(val) {
+  const k = String(val || "").trim().toLowerCase();
+  return k === "cancelled" || k === "canceled" || k === "order cancelled" || k === "order canceled" || k === "shipment cancelled" || k === "shipment canceled";
+}
+
 export function isDeliveredText(val) {
   const s = String(val || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!s) return false;
@@ -117,7 +122,9 @@ export function resolveOrderStageStatus(orderRaw, customStatus) {
   if (isCancelled) {
     finalStatus = "Cancelled";
   } else if (isReverse) {
-    finalStatus = customStatusText || "Return In Transit";
+    finalStatus = (customStatusText && !isCancelledStatusText(customStatusText))
+      ? customStatusText
+      : "Return In Transit";
   } else if (
     Number(customStatus?.clickpost_status_bucket) === 6 ||
     customStatus?.status === "Delivered" ||
@@ -150,7 +157,7 @@ export function resolveOrderStageStatus(orderRaw, customStatus) {
     finalStatus = "Processing";
   } else if (invoiceDispatchStage) {
     finalStatus = invoiceDispatchStage;
-  } else if (customStatusText) {
+  } else if (customStatusText && !isCancelledStatusText(customStatusText)) {
     finalStatus = customStatusText;
   }
 

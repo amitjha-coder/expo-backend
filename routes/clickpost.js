@@ -15,6 +15,7 @@
 
 import { MongoClient } from "mongodb";
 import { shopifyAdminRestFetch } from "../utils/shopify.js";
+import { markShopifyOrderDelivered } from "../utils/shopifyFulfillment.js";
 
 let mongoClientPromise = null;
 async function getOrderStatusDb() {
@@ -391,19 +392,21 @@ export default async function clickpostRoutes(fastify) {
 
           const safeForwardCpId = (!isReverse && Number(cpId) === 165) ? 29 : (cpId || 29);
 
+          const cacheFilter = {
+            $or: [
+              { orderNumber: effectiveOrderNum },
+              { orderNumber: cleanId },
+              { orderNumber: baseNumber },
+              { shopifyOrderId: shopifyOrderId || digitsOnly },
+              { orderId: shopifyOrderId || digitsOnly },
+              { documentNo: `#${effectiveOrderNum}` },
+              { documentNo: `#${baseNumber}` },
+              { documentNo: `#${cleanId}` }
+            ]
+          };
+
           await db.collection('order_statuses').updateOne(
-            {
-              $or: [
-                { orderNumber: effectiveOrderNum },
-                { orderNumber: cleanId },
-                { orderNumber: baseNumber },
-                { shopifyOrderId: shopifyOrderId || digitsOnly },
-                { orderId: shopifyOrderId || digitsOnly },
-                { documentNo: `#${effectiveOrderNum}` },
-                { documentNo: `#${baseNumber}` },
-                { documentNo: `#${cleanId}` }
-              ]
-            },
+            cacheFilter,
             {
               $set: {
                 orderNumber: effectiveOrderNum,
@@ -442,6 +445,40 @@ export default async function clickpostRoutes(fastify) {
             },
             { upsert: true }
           );
+
+          // Forward shipment delivered -> mark the Shopify order Fulfilled + Delivered (once).
+          if (isLiveDelivered && !isReverse && !isLiveCancelled && !customStatus?.shopify_delivered_sync?.ok) {
+            const syncOrderNum = [effectiveOrderNum, shopifyOrderNumber, baseNumber, cleanId]
+              .map((v) => String(v || '').replace(/^[#\s]+/, '').trim())
+              .find((v) => /^\d+$/.test(v));
+            if (syncOrderNum) {
+              markShopifyOrderDelivered({
+                orderNumber: syncOrderNum,
+                waybill,
+                courierName: courierName || 'Sequel',
+                trackingUrl: finalClickpostUrl || trackingUrl || '',
+                deliveredAt: latestStatusObj?.timestamp || latestStatusObj?.created_at || null,
+              })
+                .then(async (result) => {
+                  await db.collection('order_statuses').updateOne(
+                    cacheFilter,
+                    { $set: { shopify_delivered_sync: { ...result, waybill: String(waybill || ''), at: new Date() } } }
+                  );
+                  if (result.ok) {
+                    console.log(`[Clickpost Track] Shopify order #${syncOrderNum} marked Fulfilled + Delivered`);
+                  } else {
+                    console.warn(`[Clickpost Track] Shopify delivered sync skipped for #${syncOrderNum}: ${result.skipped}`);
+                  }
+                })
+                .catch(async (syncErr) => {
+                  console.warn(`[Clickpost Track] Shopify delivered sync failed for #${syncOrderNum}:`, syncErr.message);
+                  await db.collection('order_statuses').updateOne(
+                    cacheFilter,
+                    { $set: { shopify_delivered_sync: { ok: false, error: syncErr.message, waybill: String(waybill || ''), at: new Date() } } }
+                  ).catch(() => {});
+                });
+            }
+          }
         } catch (cacheErr) {
           console.warn('[Clickpost] Mongo order_statuses cache update error (non-fatal):', cacheErr.message);
         }
