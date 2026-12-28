@@ -19,6 +19,19 @@ export default async function collectionRoute(fastify) {
       }
       const normalizedFilters = normalizeMobileFilters(rawFilters);
 
+      // 1.5 Fetch collection metadata (Shopify GID + title) for Category Viewed analytics
+      let collectionMeta = null;
+      if (handle && handle !== "all") {
+        try {
+          collectionMeta = await prisma.collection.findUnique({
+            where: { handle },
+            select: { id: true, title: true, handle: true }
+          });
+        } catch (e) {
+          fastify.log.warn("Failed to fetch collection metadata: " + e.message);
+        }
+      }
+
       // 2. Calculate Aggregations for UI (Native MongoDB cache)
       const filtersResponse = await calculateFilters(handle, "", normalizedFilters);
 
@@ -27,6 +40,7 @@ export default async function collectionRoute(fastify) {
 
       if (matchingIds.length === 0) {
         return reply.send({
+          collection: collectionMeta,
           products: [],
           filters: filtersResponse,
           totalProducts: 0,
@@ -183,7 +197,7 @@ export default async function collectionRoute(fastify) {
           images: true, media: true, image: true, createdAt: true, tags: true, colors: true, type: true,
           productMetafields: true, reviewStats: true, diamondDiscount: true, makingDiscount: true,
           variants: {
-            select: { id: true, price: true, comparePrice: true, color: true, image: true, inStock: true, inventoryLevels: true, metafields: true }
+            select: { id: true, sku: true, price: true, comparePrice: true, color: true, image: true, inStock: true, inventoryLevels: true, metafields: true }
           },
           matchingProductIds: true, complementaryProductIds: true
         }
@@ -200,6 +214,7 @@ export default async function collectionRoute(fastify) {
       const mappedProducts = orderedFullProducts.map(node => formatProductForFrontend(node, is9KTCollection));
 
       return reply.send({
+        collection: collectionMeta,
         products: mappedProducts,
         filters: filtersResponse,
         totalProducts: sortableProducts.length,
