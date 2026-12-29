@@ -96,6 +96,18 @@ async function parseRazorpayResponse(response) {
   }
 }
 
+async function razorpayRequest(method, path, body) {
+  const auth = Buffer.from(`${process.env.RAZORPAY_KEY_ID || ''}:${process.env.RAZORPAY_KEY_SECRET || ''}`).toString('base64');
+  const response = await fetch(`https://api.razorpay.com/v1${path}`, {
+    method,
+    headers: { Authorization: `Basic ${auth}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(15000),
+  });
+  const { data } = await parseRazorpayResponse(response);
+  return { ok: response.ok, data };
+}
+
 export default async function schemesRoute(fastify) {
   // List all enrolled schemes (online + in-store) for a mobile number, matching website routes/schemes.js
   fastify.post("/", async (request, reply) => {
@@ -485,7 +497,86 @@ export default async function schemesRoute(fastify) {
     }
   });
 
+  // POST /api/schemes/razorpay/enrollment-order
+  // First installment of a new scheme as a one-time payment. No autopay: the customer pays each
+  // later month from My Schemes. The payment record is created on verify.
+  fastify.post('/razorpay/enrollment-order', async (request, reply) => {
+    try {
+      const amount = Number(request.body?.amount);
+      const mobile = cleanPhone(request.body?.customer_mobile);
+      if (!(amount >= 2000 && amount <= 19000) || amount % 500 !== 0) {
+        return reply.code(400).send({ error: 'Monthly amount must be ₹2,000 to ₹19,000, in steps of ₹500' });
+      }
+      if (mobile.length !== 10) return reply.code(400).send({ error: 'Customer mobile is required' });
+
+      const res = await razorpayRequest('POST', '/orders', {
+        amount: toSubunits(amount),
+        currency: 'INR',
+        receipt: `vod_app_${mobile.slice(-4)}_${Date.now().toString(36)}`,
+        notes: { type: 'scheme_enrollment', scheme_type: 'vault_of_dreams', customer_mobile: mobile },
+      });
+      if (!res.ok || !res.data.id) {
+        request.log.error({ razorpayError: res.data }, 'Scheme enrollment order failed');
+        return reply.code(502).send({ error: res.data?.error?.description || 'Failed to create payment order' });
+      }
+      return { success: true, key_id: process.env.RAZORPAY_KEY_ID, order_id: res.data.id, amount: toSubunits(amount), currency: 'INR' };
+    } catch (error) {
+      request.log.error({ err: error }, 'Scheme enrollment order failed');
+      return reply.code(503).send({ error: 'We could not reach the payment service. Please try again in a moment.' });
+    }
+  });
+
+  // One-time first installment: checks the signature, order and payment with Razorpay.
+  async function verifyEnrollmentOrder(request, reply) {
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = request.body;
+    if (!paymentId || !signature) return reply.code(400).send({ error: 'Payment details are incomplete' });
+
+    const expected = Buffer.from(
+      crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET || '').update(`${orderId}|${paymentId}`).digest('hex')
+    );
+    const given = Buffer.from(String(signature));
+    if (!process.env.RAZORPAY_KEY_SECRET || expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {
+      return reply.code(400).send({ error: 'Invalid payment signature' });
+    }
+
+    const existing = await prisma.schemePaymentRecord.findFirst({ where: { razorpayPaymentId: String(paymentId), status: 'verified' } });
+    if (existing) return { success: true, message: 'Payment already verified', enrollment: existing.enrollmentResult };
+
+    const paymentPath = `/payments/${encodeURIComponent(paymentId)}`;
+    const [order, first] = await Promise.all([
+      razorpayRequest('GET', `/orders/${encodeURIComponent(orderId)}`),
+      razorpayRequest('GET', paymentPath),
+    ]);
+    let payment = first;
+    if (!order.ok || order.data.notes?.type !== 'scheme_enrollment' || !payment.ok ||
+        payment.data.order_id !== orderId || payment.data.amount !== order.data.amount) {
+      return reply.code(400).send({ error: 'Payment verification failed' });
+    }
+    // A payment the bank only authorised is refunded unless it is captured.
+    if (payment.data.status === 'authorized') {
+      const captured = await razorpayRequest('POST', `${paymentPath}/capture`, { amount: payment.data.amount, currency: 'INR' });
+      payment = captured.ok ? captured : await razorpayRequest('GET', paymentPath);
+    }
+    if (payment.data?.status !== 'captured') {
+      return reply.code(409).send({ error: 'Your payment is still being confirmed. Please do not pay again and contact us.' });
+    }
+
+    const amount = payment.data.amount / 100;
+    await prisma.schemePaymentRecord.create({
+      data: {
+        mobile: order.data.notes.customer_mobile || null,
+        razorpayPaymentId: String(paymentId),
+        expectedAmount: amount,
+        actualPaid: amount,
+        tenure: 9,
+        status: 'verified',
+      },
+    });
+    return { success: true, message: 'Payment verified', enrollment: null };
+  }
+
   // POST /api/schemes/razorpay/subscription
+  // (autopay; only for app versions released before enrollment-order existed)
   fastify.post('/razorpay/subscription', async (request, reply) => {
     try {
       const body = request.body || {};
@@ -590,6 +681,8 @@ export default async function schemesRoute(fastify) {
   // POST /api/schemes/razorpay/verify
   fastify.post('/razorpay/verify', async (request, reply) => {
     try {
+      if (request.body?.razorpay_order_id) return await verifyEnrollmentOrder(request, reply);
+
       const body = request.body || {};
       const {
         razorpay_payment_id,
