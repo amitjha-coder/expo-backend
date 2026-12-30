@@ -6,6 +6,9 @@ import { zohoSyncState, runZohoCustomerSync } from "../utils/zohoCustomerSync.js
 import {
   getOrderStatusDb,
   getClickPostTrackingUrl,
+  extractCpIdFromUrl,
+  isDeliveredText,
+  isCancelledStatusText,
   resolveOrderStageStatus,
   resolveOrderTrackingInfo,
 } from "../utils/orderStatusHelper.js";
@@ -599,20 +602,43 @@ export default async function customerRoutes(fastify) {
       }
 
       // Fetch custom order statuses from MongoDB (synced from ERP / ClickPost / WebEngage webhooks)
+      // Match by orderNumber, RVP suffix, documentNo, AND order_workflows.documentNo (same as /orders/:id)
       const orderNumbers = ordersRaw.map((o) => String(o.order_number || o.name || "").replace(/^[#\s]+/, "").trim()).filter(Boolean);
+      const orderIdsNum = ordersRaw.map((o) => Number(o.id)).filter((n) => !Number.isNaN(n));
       const customStatusesMap = {};
       try {
         const db = await getOrderStatusDb();
         if (db && orderNumbers.length > 0) {
+          const wfDocToOrderNum = new Map();
+          const wfDocs = await db.collection("order_workflows").find({
+            $or: [
+              { orderNumber: { $in: orderNumbers.concat(orderNumbers.map((n) => `#${n}`)) } },
+              ...(orderIdsNum.length ? [{ orderId: { $in: orderIdsNum } }] : []),
+            ],
+          }).toArray();
+          const wfDocNos = [];
+          for (const wf of wfDocs) {
+            const num = String(wf.orderNumber || "").replace(/^[#\s]+/, "").trim();
+            if (wf.documentNo && num) {
+              wfDocNos.push(wf.documentNo);
+              wfDocToOrderNum.set(wf.documentNo, num);
+            }
+          }
+
           const customStatuses = await db.collection("order_statuses").find({
             $or: [
-              { orderNumber: { $in: orderNumbers } },
-              { documentNo: { $in: orderNumbers.map((n) => `#${n}`).concat(orderNumbers) } },
+              { orderNumber: { $in: orderNumbers.concat(orderNumbers.map((n) => `${n}RVP`)) } },
+              { documentNo: { $in: orderNumbers.map((n) => `#${n}`).concat(orderNumbers).concat(wfDocNos) } },
+              { reference_number: { $in: orderNumbers.map((n) => `${n}RVP`) } },
             ],
           }).toArray();
           customStatuses.forEach((cs) => {
-            const num = String(cs.orderNumber || cs.documentNo || "").replace(/^[#\s]+/, "").trim();
-            if (num) customStatusesMap[num] = cs;
+            const fromWf = cs.documentNo ? wfDocToOrderNum.get(cs.documentNo) : null;
+            const rawNum = fromWf || cs.orderNumber || String(cs.documentNo || "").replace(/^[#\s]+/, "").trim();
+            const baseNum = String(rawNum || "").replace(/rvp$/i, "").trim();
+            if (baseNum && (!customStatusesMap[baseNum] || cs.clickpost_status_bucket != null || cs.is_rvp)) {
+              customStatusesMap[baseNum] = cs;
+            }
           });
         }
       } catch (dbErr) {
@@ -636,7 +662,11 @@ export default async function customerRoutes(fastify) {
         const repItem = representativeItems[index];
         const orderNumStr = String(order.order_number || order.name || "").replace(/^[#\s]+/, "").trim();
         const customStatus = customStatusesMap[orderNumStr] || null;
-        const { finalStatus, customStatusText, isCancelled } = resolveOrderStageStatus(order, customStatus);
+        const { finalStatus, customStatusText, isReverse, isCancelled } = resolveOrderStageStatus(order, customStatus);
+        const effectiveReasonDesc =
+          finalStatus === "Delivered" && !isDeliveredText(customStatusText)
+            ? "Delivered"
+            : (customStatusText && !isCancelledStatusText(customStatusText) ? customStatusText : null);
 
         return {
           id: order.admin_graphql_api_id,
@@ -645,13 +675,20 @@ export default async function customerRoutes(fastify) {
           date: new Date(order.processed_at).toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' }),
           processedAt: order.processed_at,
           status: finalStatus,
+          isReverse,
           customStatus,
-          reason_status_description: customStatusText || null,
+          reason_status_description: effectiveReasonDesc,
           erpStatus: customStatus?.reason_status_description || null,
           documentDate: customStatus?.documentDate || null,
           cancelledAt: order.cancelled_at || null,
           cancelReason: order.cancel_reason || null,
           fulfillmentStatus: order.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
+          fulfillments: (order.fulfillments || []).map((f) => ({
+            id: f.id,
+            status: f.status,
+            shipmentStatus: f.shipment_status || null,
+            trackingNumber: f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || null,
+          })),
           financialStatus: order.financial_status || 'PENDING',
           amount: new Intl.NumberFormat('en-IN', { style: 'currency', currency: order.currency }).format(order.total_price),
           product: repItem?.name || "Jewelry Item",
@@ -800,6 +837,11 @@ export default async function customerRoutes(fastify) {
         }
       }
 
+      const effectiveReasonDesc =
+        finalStatus === "Delivered" && !isDeliveredText(stageResolved.customStatusText)
+          ? "Delivered"
+          : (stageResolved.customStatusText && !isCancelledStatusText(stageResolved.customStatusText) ? stageResolved.customStatusText : null);
+
       const order = {
         id: orderRaw.admin_graphql_api_id,
         orderNumber: orderNumStr || orderRaw.name,
@@ -809,7 +851,7 @@ export default async function customerRoutes(fastify) {
         cancelReason: orderRaw.cancel_reason || null,
         status: finalStatus,
         customStatus: customStatus || null,
-        reason_status_description: stageResolved.customStatusText || null,
+        reason_status_description: effectiveReasonDesc,
         erpStatus: customStatus?.reason_status_description || null,
         invoice,
         specs,
@@ -820,15 +862,24 @@ export default async function customerRoutes(fastify) {
         fulfillmentStatus: orderRaw.fulfillment_status || (stageResolved.isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
         fulfillments: (orderRaw.fulfillments || []).map((f) => {
           const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
-          const fulfillmentCpId = cpId || f.courier_partner_id || null;
+          const urlCpId =
+            extractCpIdFromUrl(f.tracking_url) ||
+            (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+          const fulfillmentCpId =
+            urlCpId ||
+            cpId ||
+            f.courier_partner_id ||
+            (String(f.tracking_company || "").toLowerCase().includes("sequel") ? (stageResolved.isReverse ? 165 : 29) : null);
           return {
             id: f.id,
             status: f.status,
+            shipmentStatus: f.shipment_status || null,
+            updatedAt: f.updated_at || null,
             trackingCompany: f.tracking_company,
             trackingNumber: f.tracking_number,
             trackingNumbers: f.tracking_numbers || (f.tracking_number ? [f.tracking_number] : []),
-            trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId) : f.tracking_url,
-            trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : [])),
+            trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId, stageResolved.isReverse) : f.tracking_url,
+            trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId, stageResolved.isReverse)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : [])),
           };
         }),
         financialStatus: orderRaw.financial_status || 'PENDING',

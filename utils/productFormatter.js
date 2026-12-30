@@ -113,6 +113,8 @@ export function formatProductForFrontend(node, is9KTCollection = false) {
   return {
     id: node.id,
     shopifyId: node.shopifyId,
+    sku: selectedVariant?.sku || "",
+    variantId: selectedVariant?.id || "",
     title: node.title,
     handle: node.handle,
     images,
