@@ -201,8 +201,8 @@ export default async function reviewsRoute(fastify) {
 
   fastify.post("/", async (request, reply) => {
     try {
-      const apiKey = process.env.NECTOR_API_KEY || "1b00001c-26f4-4b62-a601-4f874e63f108";
-      const workspaceId = process.env.NECTOR_WORKSPACE_ID || "1b00001c-26f4-4b62-a601-4f874e63f108";
+      const apiKey = process.env.NECTOR_API_KEY;
+      const workspaceId = process.env.NECTOR_WORKSPACE_ID;
       if (!apiKey || !workspaceId) return reply.status(500).send({ error: "Configuration error" });
 
       const action = request.query.action;

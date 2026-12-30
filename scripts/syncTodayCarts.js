@@ -1,13 +1,14 @@
 import { MongoClient } from 'mongodb';
 import { PrismaClient } from '@prisma/client';
 import dotenv from 'dotenv';
+import { requireEnv } from '../utils/requireEnv.js';
 import path from 'path';
 import crypto from 'crypto';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 const prisma = new PrismaClient();
-const mongoUri = process.env.MONGODB_URI || "mongodb+srv://lucira_db_user:admin1985@cluster0.f1hn1yl.mongodb.net/shopify-app";
+const mongoUri = requireEnv('MONGODB_URI', 'LIVE_MONGODB_URI');
 const client = new MongoClient(mongoUri);
 
 async function syncCarts() {

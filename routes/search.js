@@ -5,13 +5,14 @@ import { calculateFilters, normalizeMobileFilters, filterProducts, getLoadedCach
 import { Meilisearch } from 'meilisearch';
 import { generateImageEmbedding } from '../utils/ai.js';
 import { syncSingleCollection } from '../utils/shopifySync.js';
+import { meiliKey } from '../utils/requireEnv.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
 const meiliClient = new Meilisearch({
   host: process.env.MEILI_HOST || "http://127.0.0.1:7700",
-  apiKey: process.env.MEILI_MASTER_KEY || "gHl_mhYJ4BMPtqjnbccrjV5oWIEX54-zHy_pIiR2y_w",
+  apiKey: meiliKey(),
 });
 
 export default async function searchRoute(fastify) {

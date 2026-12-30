@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import { syncSingleProduct, syncSingleCollection } from '../utils/shopifySync.js';
 import { syncSingleCustomer, deleteSingleCustomer } from '../utils/customerSync.js';
@@ -6,10 +7,11 @@ import { prisma } from '../utils/prisma.js';
 import { getFilteredProductIds } from '../utils/filters.js';
 import { upsertWorkflowOrderInPostgres, cancelWorkflowOrderInPostgres } from '../utils/workflowService.js';
 import { Meilisearch } from 'meilisearch';
+import { meiliKey } from '../utils/requireEnv.js';
 
 const meiliClient = new Meilisearch({
   host: process.env.MEILI_HOST || 'http://127.0.0.1:7700',
-  apiKey: process.env.MEILI_MASTER_KEY || "gHl_mhYJ4BMPtqjnbccrjV5oWIEX54-zHy_pIiR2y_w",
+  apiKey: meiliKey(),
 });
 
 const webhookQueue = [];

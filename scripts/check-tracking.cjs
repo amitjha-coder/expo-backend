@@ -1,6 +1,8 @@
-﻿const { MongoClient } = require('mongodb');
+﻿require('dotenv').config();
+const { MongoClient } = require('mongodb');
 async function run() {
-  const uri = process.env.LIVE_MONGODB_URI || 'mongodb+srv://lucira_db_user:admin1985@cluster0.f1hn1yl.mongodb.net/shopify-app';
+  const uri = process.env.LIVE_MONGODB_URI;
+  if (!uri) throw new Error("Set LIVE_MONGODB_URI in the env file first.");
   const client = new MongoClient(uri);
   try {
     await client.connect();

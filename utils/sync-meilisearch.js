@@ -3,10 +3,11 @@ dotenv.config();
 
 import { Meilisearch } from 'meilisearch';
 import { prisma } from './prisma.js';
+import { meiliKey } from './requireEnv.js';
 
 const client = new Meilisearch({
   host: process.env.MEILI_URL || process.env.MEILI_HOST || 'http://127.0.0.1:7700',
-  apiKey: process.env.MEILI_KEY || process.env.MEILI_MASTER_KEY || "gHl_mhYJ4BMPtqjnbccrjV5oWIEX54-zHy_pIiR2y_w",
+  apiKey: process.env.MEILI_KEY || meiliKey(),
 });
 
 const mapProductForSearch = (node) => {

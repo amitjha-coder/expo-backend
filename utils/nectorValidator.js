@@ -1,3 +1,5 @@
+import { requireEnv } from './requireEnv.js';
+
 export async function validateNectorPoints(userId, requestedCoinValue, requestedFiatValue, subtotalAmount) {
   if (!userId) {
     return { valid: false, error: "User ID is required to validate Nector points" };
@@ -10,7 +12,7 @@ export async function validateNectorPoints(userId, requestedCoinValue, requested
   try {
     const numericId = String(userId).match(/\d+/)?.[0] || userId;
     const customerId = `shopify-${numericId}`;
-    const webhookKey = process.env.NECTOR_WEBHOOK_KEY || "1b00001c-26f4-4b62-a601-4f874e63f108";
+    const webhookKey = requireEnv('NECTOR_WEBHOOK_KEY');
     
     const nectorRes = await fetch(`https://platform.nector.io/api/open/integrations/customcheckoutwebhook/${webhookKey}`, {
       method: "POST",

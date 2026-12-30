@@ -1,3 +1,4 @@
+import { requireEnv } from '../utils/requireEnv.js';
 import crypto from "crypto";
 import { prisma } from "../utils/prisma.js";
 import { buildCartLookup, normalizeUserId } from "../utils/cartIdentity.js";
@@ -380,7 +381,7 @@ function verifyRazorpaySignature({ razorpayOrderId, razorpayPaymentId, razorpayS
 
 async function callNectorPerform({ userId, orderId, amount }) {
   try {
-    const webhookKey = process.env.NECTOR_WEBHOOK_KEY || "1b00001c-26f4-4b62-a601-4f874e63f108";
+    const webhookKey = requireEnv('NECTOR_WEBHOOK_KEY');
     const numericId = String(userId || "").match(/\d+/)?.[0] || userId;
     const customerId = `shopify-${numericId}`;
     
