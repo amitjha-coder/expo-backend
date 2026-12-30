@@ -96,6 +96,18 @@ async function parseRazorpayResponse(response) {
   }
 }
 
+async function razorpayRequest(method, path, body) {
+  const auth = Buffer.from(`${process.env.RAZORPAY_KEY_ID || ''}:${process.env.RAZORPAY_KEY_SECRET || ''}`).toString('base64');
+  const response = await fetch(`https://api.razorpay.com/v1${path}`, {
+    method,
+    headers: { Authorization: `Basic ${auth}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(15000),
+  });
+  const { data } = await parseRazorpayResponse(response);
+  return { ok: response.ok, data };
+}
+
 export default async function schemesRoute(fastify) {
   // List all enrolled schemes (online + in-store) for a mobile number, matching website routes/schemes.js
   fastify.post("/", async (request, reply) => {
@@ -109,7 +121,7 @@ export default async function schemesRoute(fastify) {
       const data = await ornaverseFetch('/Services/POS/SchemeEnrollment/List', 'POST', { mobile: cleanedMobile });
       let entities = data?.Entities || [];
 
-      // Fallback: if 0 entities found, retry with raw mobile or +91-prefixed mobile (historical/store records)
+      // Fallback: if 0 entities found by mobile, retry with raw/+91 mobile, then lookup party_id via GetCustomer
       if (entities.length === 0) {
         const candidates = [
           mobile && String(mobile).trim() !== cleanedMobile ? String(mobile).trim() : null,
@@ -125,6 +137,24 @@ export default async function schemesRoute(fastify) {
             }
           } catch (_e) {}
         }
+      }
+
+      // Final fallback: resolve party_id from Ornaverse Customer and list enrollments by party_id
+      if (entities.length === 0) {
+        try {
+          const custRes = await ornaverseFetch('/Services/POS/Customer/GetCustomer', 'POST', { mobile: cleanedMobile });
+          const cust = custRes?.Entity || (Array.isArray(custRes?.Entities) ? custRes.Entities[0] : null);
+          const partyId = Number(cust?.party_id || cust?.Id || 0);
+          if (partyId > 0) {
+            const byParty = await ornaverseFetch('/Services/POS/SchemeEnrollment/List', 'POST', {
+              Take: 0,
+              party_id: partyId,
+            });
+            if (Array.isArray(byParty?.Entities) && byParty.Entities.length > 0) {
+              entities = byParty.Entities;
+            }
+          }
+        } catch (_e) {}
       }
 
       return reply.send({ schemes: entities });
@@ -191,19 +221,14 @@ export default async function schemesRoute(fastify) {
       const partyName = `${payload.first_name || ''} ${payload.last_name || ''}`.trim() || existing.party_name || existing.PartyName || "Customer";
 
       const entity = {
-        // party_type: existing.party_type || "9",
-        // party_code: existing.party_code || "0010900434",
         party_name: partyName,
-        phone_code: existing.phone_code || "",
-        mobile: mobile || existing.mobile || existing.Mobile || "",
-        phone: mobile || existing.phone || existing.Phone || "",
-        //  party_sub_type: existing.party_sub_type || "6",
+        phone_code: existing.phone_code || "91",
+        mobile: mobile || cleanPhone(existing.mobile || existing.Mobile) || "",
+        phone: mobile || cleanPhone(existing.phone || existing.Phone) || "",
         prefix: existing.prefix || "",
-        //  business_name: existing.business_name || "",
         email: payload.email || existing.email || existing.Email || "",
         address: payload.address || existing.address || existing.Address || "",
         address_1: payload.address1 || existing.address_1 || existing.Address1 || "",
-        // country_id: existing.country_id || "101",
         state_id: existing.state_id,
         city_id: existing.city_id,
         pin_code: payload.zip ? parseInt(payload.zip, 10) : (parseInt(existing.pin_code || existing.PinCode, 10) || 400095),
@@ -218,7 +243,6 @@ export default async function schemesRoute(fastify) {
         dl_number: existing.dl_number || "",
         pan_no: existing.pan_no || "",
         tax_no: existing.tax_no || "",
-        // tax_reg_type: existing.tax_reg_type || "4",
         image: existing.image || null,
         pan_document: existing.pan_document || null,
         other_document: existing.other_document || null,
@@ -229,12 +253,8 @@ export default async function schemesRoute(fastify) {
         coef: existing.coef || 0,
         party_contacts: existing.party_contacts || [],
         price_list_id: existing.price_list_id || "",
-        // markup_policy_id: existing.markup_policy_id || 0,
-        // discounting_policy_id: existing.discounting_policy_id || 0,
         stone_markup: existing.stone_markup || 0,
         labour_markup: existing.labour_markup || 0,
-        //   payable_ledger_id: existing.payable_ledger_id || "167",
-        //  receivable_ledger_id: existing.receivable_ledger_id || "167",
         external_customer_id: String(partyId),
         party_id: partyId
       };
@@ -247,18 +267,64 @@ export default async function schemesRoute(fastify) {
       fastify.log.info("Sending to POS Update: " + JSON.stringify(requestBody));
 
       const data = await ornaverseFetch('/Services/POS/Customer/Update', 'POST', requestBody);
-      return data;
+      return {
+        ...data,
+        party_id: partyId,
+        EntityId: partyId,
+      };
     } catch (error) {
       return reply.code(error.status || 500).send({ error: error.message, details: error.details });
     }
   });
 
-  // POST /api/schemes/customer/create
+  // POST /api/schemes/customer/create (aligned with website backend/routes/schemes-payment.js)
   fastify.post('/customer/create', async (request, reply) => {
     try {
       const payload = request.body || {};
-      const data = await ornaverseFetch('/Services/POS/Customer/Generate', 'POST', payload);
-      return data;
+      const rawMobile = payload.phone || payload.mobile;
+      if (!rawMobile) return reply.code(400).send({ error: "Mobile number is required" });
+      const mobile = cleanPhone(rawMobile);
+
+      // First check if customer already exists in Ornaverse
+      const getResponse = await ornaverseFetch('/Services/POS/Customer/GetCustomer', 'POST', { mobile }).catch(() => ({}));
+      const existing = getResponse?.Entity || (Array.isArray(getResponse?.Entities) ? getResponse.Entities[0] : null);
+
+      if (existing && (existing.party_id || existing.Id)) {
+        const existingPartyId = existing.party_id || existing.Id;
+        return {
+          EntityId: existingPartyId,
+          party_id: existingPartyId,
+          ...existing,
+        };
+      }
+
+      const partyName = `${payload.first_name || ''} ${payload.last_name || ''}`.trim() || payload.party_name || "Customer";
+      const pinCode = payload.zip ? parseInt(payload.zip, 10) : (payload.pin_code ? parseInt(payload.pin_code, 10) : 400095);
+
+      const entity = {
+        party_name: partyName,
+        party_type: 9,
+        party_sub_type: 6,
+        phone: mobile,
+        mobile: mobile,
+        country_id: 101,
+        currency_id: 103,
+        email: payload.email || `${mobile}@lucira.internal`,
+        address: payload.address || "",
+        pin_code: pinCode,
+        company_id: 1,
+        tax_reg_type: 4,
+        is_disabled: false,
+      };
+
+      const data = await ornaverseFetch('/Services/POS/Customer/Create', 'POST', { Entity: entity });
+      const partyId = data?.EntityId;
+
+      return {
+        ...data,
+        party_id: partyId,
+        EntityId: partyId,
+      };
     } catch (error) {
       return reply.code(error.status || 500).send({ error: error.message, details: error.details });
     }
@@ -370,21 +436,26 @@ export default async function schemesRoute(fastify) {
   fastify.post('/payment-records', async (request, reply) => {
     try {
       const body = request.body || {};
-      const filter = {};
-      if (body.receipt_entity_id) filter.receiptEntityId = String(body.receipt_entity_id);
-      else if (body.razorpay_payment?.razorpay_payment_id) filter.razorpayPaymentId = String(body.razorpay_payment.razorpay_payment_id);
-      else if (body.subscription?.id) filter.subscriptionId = String(body.subscription.id);
-      else if (body.enrollment_result?.EntityId) filter.enrollmentEntityId = String(body.enrollment_result.EntityId);
-      else if (body.customer?.mobile) filter.mobile = String(body.customer.mobile);
-      else return reply.code(400).send({ error: "Unable to identify payment record" });
+      const orConditions = [];
+      const receiptId = body.receipt_entity_id || body.receiptEntityId || body.receipt_create_result?.EntityId;
+      if (body.subscription?.id) orConditions.push({ subscriptionId: String(body.subscription.id) });
+      if (body.razorpay_payment?.razorpay_payment_id) orConditions.push({ razorpayPaymentId: String(body.razorpay_payment.razorpay_payment_id) });
+      if (receiptId) orConditions.push({ receiptEntityId: String(receiptId) });
+      if (body.enrollment_result?.EntityId) orConditions.push({ enrollmentEntityId: String(body.enrollment_result.EntityId) });
+      if (orConditions.length === 0 && body.customer?.mobile) {
+        orConditions.push({ mobile: String(body.customer.mobile) });
+      }
+      if (orConditions.length === 0) {
+        return reply.code(400).send({ error: "Unable to identify payment record" });
+      }
 
       const data = {
-        mobile: body.customer?.mobile ? String(body.customer.mobile) : null,
+        mobile: body.customer?.mobile ? String(body.customer.mobile) : (body.customer?.phone ? String(body.customer.phone) : null),
         partyId: body.customer?.party_id ? String(body.customer.party_id) : null,
         subscriptionId: body.subscription?.id ? String(body.subscription.id) : null,
         razorpayPaymentId: body.razorpay_payment?.razorpay_payment_id ? String(body.razorpay_payment.razorpay_payment_id) : null,
         enrollmentEntityId: body.enrollment_result?.EntityId ? String(body.enrollment_result.EntityId) : null,
-        receiptEntityId: body.receipt_entity_id || body.receipt_create_result?.EntityId || null,
+        receiptEntityId: receiptId ? String(receiptId) : null,
         customer: body.customer || null,
         enrollmentDraft: body.enrollment_draft || null,
         paymentContext: body.payment_context || null,
@@ -402,7 +473,10 @@ export default async function schemesRoute(fastify) {
         receiptCreateError: body.receipt_create_error || null,
       };
 
-      const existingRecord = await prisma.schemePaymentRecord.findFirst({ where: filter });
+      const existingRecord = await prisma.schemePaymentRecord.findFirst({
+        where: { OR: orConditions },
+        orderBy: { createdAt: 'desc' },
+      });
       let result;
 
       if (existingRecord) {
@@ -423,7 +497,86 @@ export default async function schemesRoute(fastify) {
     }
   });
 
+  // POST /api/schemes/razorpay/enrollment-order
+  // First installment of a new scheme as a one-time payment. No autopay: the customer pays each
+  // later month from My Schemes. The payment record is created on verify.
+  fastify.post('/razorpay/enrollment-order', async (request, reply) => {
+    try {
+      const amount = Number(request.body?.amount);
+      const mobile = cleanPhone(request.body?.customer_mobile);
+      if (!(amount >= 2000 && amount <= 19000) || amount % 500 !== 0) {
+        return reply.code(400).send({ error: 'Monthly amount must be ₹2,000 to ₹19,000, in steps of ₹500' });
+      }
+      if (mobile.length !== 10) return reply.code(400).send({ error: 'Customer mobile is required' });
+
+      const res = await razorpayRequest('POST', '/orders', {
+        amount: toSubunits(amount),
+        currency: 'INR',
+        receipt: `vod_app_${mobile.slice(-4)}_${Date.now().toString(36)}`,
+        notes: { type: 'scheme_enrollment', scheme_type: 'vault_of_dreams', customer_mobile: mobile },
+      });
+      if (!res.ok || !res.data.id) {
+        request.log.error({ razorpayError: res.data }, 'Scheme enrollment order failed');
+        return reply.code(502).send({ error: res.data?.error?.description || 'Failed to create payment order' });
+      }
+      return { success: true, key_id: process.env.RAZORPAY_KEY_ID, order_id: res.data.id, amount: toSubunits(amount), currency: 'INR' };
+    } catch (error) {
+      request.log.error({ err: error }, 'Scheme enrollment order failed');
+      return reply.code(503).send({ error: 'We could not reach the payment service. Please try again in a moment.' });
+    }
+  });
+
+  // One-time first installment: checks the signature, order and payment with Razorpay.
+  async function verifyEnrollmentOrder(request, reply) {
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = request.body;
+    if (!paymentId || !signature) return reply.code(400).send({ error: 'Payment details are incomplete' });
+
+    const expected = Buffer.from(
+      crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET || '').update(`${orderId}|${paymentId}`).digest('hex')
+    );
+    const given = Buffer.from(String(signature));
+    if (!process.env.RAZORPAY_KEY_SECRET || expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {
+      return reply.code(400).send({ error: 'Invalid payment signature' });
+    }
+
+    const existing = await prisma.schemePaymentRecord.findFirst({ where: { razorpayPaymentId: String(paymentId), status: 'verified' } });
+    if (existing) return { success: true, message: 'Payment already verified', enrollment: existing.enrollmentResult };
+
+    const paymentPath = `/payments/${encodeURIComponent(paymentId)}`;
+    const [order, first] = await Promise.all([
+      razorpayRequest('GET', `/orders/${encodeURIComponent(orderId)}`),
+      razorpayRequest('GET', paymentPath),
+    ]);
+    let payment = first;
+    if (!order.ok || order.data.notes?.type !== 'scheme_enrollment' || !payment.ok ||
+        payment.data.order_id !== orderId || payment.data.amount !== order.data.amount) {
+      return reply.code(400).send({ error: 'Payment verification failed' });
+    }
+    // A payment the bank only authorised is refunded unless it is captured.
+    if (payment.data.status === 'authorized') {
+      const captured = await razorpayRequest('POST', `${paymentPath}/capture`, { amount: payment.data.amount, currency: 'INR' });
+      payment = captured.ok ? captured : await razorpayRequest('GET', paymentPath);
+    }
+    if (payment.data?.status !== 'captured') {
+      return reply.code(409).send({ error: 'Your payment is still being confirmed. Please do not pay again and contact us.' });
+    }
+
+    const amount = payment.data.amount / 100;
+    await prisma.schemePaymentRecord.create({
+      data: {
+        mobile: order.data.notes.customer_mobile || null,
+        razorpayPaymentId: String(paymentId),
+        expectedAmount: amount,
+        actualPaid: amount,
+        tenure: 9,
+        status: 'verified',
+      },
+    });
+    return { success: true, message: 'Payment verified', enrollment: null };
+  }
+
   // POST /api/schemes/razorpay/subscription
+  // (autopay; only for app versions released before enrollment-order existed)
   fastify.post('/razorpay/subscription', async (request, reply) => {
     try {
       const body = request.body || {};
@@ -528,6 +681,8 @@ export default async function schemesRoute(fastify) {
   // POST /api/schemes/razorpay/verify
   fastify.post('/razorpay/verify', async (request, reply) => {
     try {
+      if (request.body?.razorpay_order_id) return await verifyEnrollmentOrder(request, reply);
+
       const body = request.body || {};
       const {
         razorpay_payment_id,
@@ -593,6 +748,8 @@ export default async function schemesRoute(fastify) {
             ...enrollment_payload,
             Amount: paidAmount
           };
+          if (securedPayload.mobile) securedPayload.mobile = cleanPhone(securedPayload.mobile);
+          if (securedPayload.phone) securedPayload.phone = cleanPhone(securedPayload.phone);
           enrollmentResult = await ornaverseFetch('/Services/POS/SchemeEnrollment/Create', 'POST', { Entity: securedPayload });
         } catch (err) {
           console.error('Ornaverse Enrollment Error:', err);

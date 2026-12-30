@@ -52,16 +52,7 @@ function formatCartForFrontend(cart) {
 
   const items = cart.items ? [...cart.items].reverse() : [];
   const edges = items.map((item) => {
-    const isFree = item.isFreeGift === true ||
-      item.properties?._is_free_gift === 'true' ||
-      item.properties?.is_free_gift === 'true' ||
-      String(item.title || '').toLowerCase().includes('gold coin') ||
-      String(item.title || '').toLowerCase().includes('free gift') ||
-      String(item.title || '').toLowerCase().includes('silver bracelet') ||
-      String(item.variantTitle || '').toLowerCase().includes('free gift') ||
-      String(item.variantTitle || '').toLowerCase().includes('gold coin') ||
-      String(item.variantTitle || '').toLowerCase().includes('silver bracelet') ||
-      (Number(item.price) === 0 && !String(item.variantId || '').includes("47709366026458"));
+    const isFree = isFreeGiftItemCheck(item);
 
     const itemPrice = isFree ? "0" : String(item.price || item.finalPrice || 0);
 
@@ -103,7 +94,7 @@ function formatCartForFrontend(cart) {
             { name: "Size", value: item.size ? String(item.size) : "" }
           ],
           product: {
-            id: item.productId || item.shopifyId || item.id,
+            id: item.shopifyId || item.productId || item.id,
             title: item.title || "Product",
             handle: item.handle || "product",
             inStock: isItemInStock,

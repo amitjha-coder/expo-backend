@@ -4,6 +4,7 @@ import { getFreeGiftOfferSettings } from "../routes/settings.js";
 import { getWebsiteCartSnapshot, numericCustomerId, variantKey } from "./websiteCartMirror.js";
 
 export const INSURANCE_VARIANT_ID = "47709366026458";
+export const FREE_GOLD_COIN_VARIANT_ID = "47661824082138";
 const REMOVAL_LEDGER_PREFIX = "cart_removals:";
 const MAX_REMOVAL_ENTRIES = 100;
 const WEBSITE_CONTEXTS = new Set(["storefront", "localhost", null, ""]);
@@ -29,16 +30,26 @@ export function isFreeGiftItemCheck(item) {
     return true;
   }
 
-  const title = String(item.title || item.variantTitle || "").toLowerCase();
+  const cleanVid = normalizeVariantId(item.variantId);
+  if (cleanVid === FREE_GOLD_COIN_VARIANT_ID) {
+    return true;
+  }
+
+  const title = String(item.title || "").toLowerCase();
+  const variantTitle = String(item.variantTitle || "").toLowerCase();
   if (
-    title.includes("gold coin") ||
     title.includes("free gift") ||
-    title.includes("silver bracelet") ||
-    title.startsWith("free ")
+    title.includes("free gold coin") ||
+    title.includes("free silver bracelet") ||
+    title.startsWith("free ") ||
+    variantTitle.includes("free gift") ||
+    variantTitle.includes("free gold coin") ||
+    variantTitle.includes("free silver bracelet") ||
+    variantTitle.startsWith("free ")
   ) {
     return true;
   }
-  const cleanVid = normalizeVariantId(item.variantId);
+
   if (cleanVid !== INSURANCE_VARIANT_ID && Number(item.price ?? item.finalPrice ?? -1) === 0) {
     return true;
   }
