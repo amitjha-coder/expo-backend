@@ -1,3 +1,4 @@
+import { requireEnv } from '../utils/requireEnv.js';
 import { MongoClient } from 'mongodb';
 
 const FALLBACK_COUPONS = [
@@ -74,7 +75,7 @@ const FALLBACK_COUPONS = [
 ];
 
 async function getActiveDiscountsFromMongo() {
-  const uri = process.env.LIVE_MONGODB_URI || process.env.MONGODB_URI || 'mongodb+srv://lucira_db_user:admin1985@cluster0.f1hn1yl.mongodb.net/shopify-app';
+  const uri = requireEnv('LIVE_MONGODB_URI', 'MONGODB_URI');
   const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000 });
   try {
     await client.connect();

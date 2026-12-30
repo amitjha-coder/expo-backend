@@ -1,7 +1,9 @@
+import 'dotenv/config';
+import { requireEnv } from '../utils/requireEnv.js';
 import { MongoClient } from 'mongodb';
 import { PrismaClient } from '@prisma/client';
 
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb+srv://lucira_db_user:admin1985@cluster0.f1hn1yl.mongodb.net/shopify-app";
+const MONGODB_URI = requireEnv('MONGODB_URI', 'LIVE_MONGODB_URI');
 const prisma = new PrismaClient();
 
 async function migrateWishlists() {

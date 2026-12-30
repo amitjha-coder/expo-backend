@@ -1,6 +1,9 @@
 const { MongoClient } = require('mongodb');
 
-const uri = "mongodb+srv://lucira:j0FvE1P5gX42VqM6@lucira.7t2c8.mongodb.net/?retryWrites=true&w=majority&appName=lucira";
+require('dotenv').config();
+// The database to check. It is a different one from LIVE_MONGODB_URI.
+const uri = process.env.CHECK_MONGODB_URI;
+if (!uri) throw new Error("Set CHECK_MONGODB_URI in the env file first.");
 
 async function main() {
   const client = new MongoClient(uri);

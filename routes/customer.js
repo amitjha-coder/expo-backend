@@ -1,3 +1,4 @@
+import { requireEnv } from '../utils/requireEnv.js';
 import { shopifyStorefrontFetch, shopifyAdminFetch, shopifyAdminRestFetch } from "../utils/shopify.js";
 import { prisma } from "../utils/prisma.js";
 import { posSyncState, runPosCustomerSync, isPlaceholderCustomerName, getOrnaverseToken } from "../utils/posCustomerSync.js";
@@ -971,7 +972,7 @@ export default async function customerRoutes(fastify) {
       
       const numericId = String(userId).match(/\d+/)?.[0] || userId;
       const customerId = `shopify-${numericId}`;
-      const webhookKey = process.env.NECTOR_WEBHOOK_KEY || "1b00001c-26f4-4b62-a601-4f874e63f108";
+      const webhookKey = requireEnv('NECTOR_WEBHOOK_KEY');
       
       const nectorRes = await fetch(`https://platform.nector.io/api/open/integrations/customcheckoutwebhook/${webhookKey}`, {
         method: "POST",
@@ -1037,7 +1038,7 @@ export default async function customerRoutes(fastify) {
       );
       const referralData = referralResponse.ok ? await referralResponse.json() : {};
 
-      const webhookKey = process.env.NECTOR_WEBHOOK_KEY || "1b00001c-26f4-4b62-a601-4f874e63f108";
+      const webhookKey = requireEnv('NECTOR_WEBHOOK_KEY');
       const pointsResponse = await fetch(`https://platform.nector.io/api/open/integrations/customcheckoutwebhook/${webhookKey}`, {
         method: "POST",
         headers: { "x-source": "web", "Content-Type": "application/json" },

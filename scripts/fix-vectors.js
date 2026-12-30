@@ -1,10 +1,11 @@
 import { Meilisearch } from 'meilisearch';
 import dotenv from 'dotenv';
+import { meiliKey } from '../utils/requireEnv.js';
 dotenv.config({ path: '../.env' }); // or whichever env file is used
 
 const meiliClient = new Meilisearch({
   host: "http://127.0.0.1:7700",
-  apiKey: process.env.MEILI_MASTER_KEY || "gHl_mhYJ4BMPtqjnbccrjV5oWIEX54-zHy_pIiR2y_w",
+  apiKey: meiliKey(),
 });
 
 async function main() {

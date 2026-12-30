@@ -1,12 +1,11 @@
 import { MongoClient } from 'mongodb';
 import { prisma } from '../utils/prisma.js';
-
-const MONGODB_URI = process.env.LIVE_MONGODB_URI || process.env.MONGODB_URI || 'mongodb+srv://lucira_db_user:admin1985@cluster0.f1hn1yl.mongodb.net/shopify-app';
+import { requireEnv } from '../utils/requireEnv.js';
 
 let mongoClient = null;
 async function getMongoDb() {
   if (!mongoClient) {
-    mongoClient = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 4000 });
+    mongoClient = new MongoClient(requireEnv('LIVE_MONGODB_URI', 'MONGODB_URI'), { serverSelectionTimeoutMS: 4000 });
     await mongoClient.connect();
   }
   return mongoClient.db('shopify-app');
